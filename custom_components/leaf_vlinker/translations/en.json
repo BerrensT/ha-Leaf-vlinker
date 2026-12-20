@@ -208,6 +208,39 @@
           "auffaellig": "Noticeable",
           "kritisch": "Critical"
         }
+      },
+      "odometer": {
+        "name": "Odometer"
+      },
+      "tyre_fl": {
+        "name": "Tyre pressure front left"
+      },
+      "tyre_fr": {
+        "name": "Tyre pressure front right"
+      },
+      "tyre_rl": {
+        "name": "Tyre pressure rear left"
+      },
+      "tyre_rr": {
+        "name": "Tyre pressure rear right"
+      },
+      "ambient_temp": {
+        "name": "Ambient temperature"
+      },
+      "trip_km": {
+        "name": "Last trip distance"
+      },
+      "trip_kwh": {
+        "name": "Last trip energy"
+      },
+      "trip_kwh_100km": {
+        "name": "Last trip consumption"
+      },
+      "charge_kwh": {
+        "name": "Last charge into battery"
+      },
+      "suspicious_cells_count": {
+        "name": "Suspicious cells (long-term)"
       }
     },
     "binary_sensor": {
@@ -219,6 +252,15 @@
       },
       "battery_problem": {
         "name": "Battery problem"
+      },
+      "battery_hot": {
+        "name": "Battery hot"
+      },
+      "trip_active": {
+        "name": "Trip active"
+      },
+      "charge_active": {
+        "name": "Charging active"
       }
     },
     "button": {

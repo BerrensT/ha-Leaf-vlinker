@@ -16,6 +16,8 @@ LBC_TX = "79B"  # Li-ion battery controller (BMS)
 LBC_RX = "7BB"
 VCM_TX = "797"  # vehicle control module / charger
 VCM_RX = "79A"
+BCM_TX = "743"  # body control / meter: odometer, tyre pressures
+BCM_RX = "763"
 
 NUM_CELLS = 96
 
@@ -200,6 +202,30 @@ def decode_charge_mode(p: bytes) -> dict[str, Any]:
     }
 
 
+def decode_odometer(p: bytes) -> dict[str, Any]:
+    if len(p) < 3:
+        raise DecodeError("odometer: short reply")
+    km = _u(p, 0, 3)
+    if not 0 < km < 2_000_000:
+        raise DecodeError(f"odometer: implausible {km}")
+    return {"odometer": km}
+
+
+def _tyre(key: str) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        if len(p) < 1 or p[0] in (0x00, 0xFF):
+            raise DecodeError(f"{key}: no value")
+        return {key: round(p[0] * 1.7236894 / 100.0, 2)}  # bar
+
+    return dec
+
+
+def decode_ambient(p: bytes) -> dict[str, Any]:
+    if len(p) < 1 or p[0] == 0xFF:
+        raise DecodeError("ambient: no value")
+    return {"ambient_temp": round(p[0] / 2.0 - 40.0, 1)}
+
+
 REQ_BATTERY = LeafRequest("battery", LBC_TX, LBC_RX, "2101", decode_battery)
 REQ_CELLS = LeafRequest("cells", LBC_TX, LBC_RX, "2102", decode_cells)
 REQ_TEMPS = LeafRequest("temps", LBC_TX, LBC_RX, "2104", decode_temps)
@@ -211,6 +237,14 @@ REQ_12V = LeafRequest("aux_12v", VCM_TX, VCM_RX, "221183", decode_12v_current)
 REQ_OBC = LeafRequest("obc_power", VCM_TX, VCM_RX, "221236", decode_obc_power)
 REQ_PLUG = LeafRequest("plug_state", VCM_TX, VCM_RX, "221234", decode_plug_state)
 REQ_POWER = LeafRequest("power_on", VCM_TX, VCM_RX, "221304", decode_power_switch)
+REQ_ODO = LeafRequest("odometer", BCM_TX, BCM_RX, "220E01", decode_odometer)
+REQ_TYRES = (
+    LeafRequest("tyre_fl", BCM_TX, BCM_RX, "220E26", _tyre("tyre_fl")),
+    LeafRequest("tyre_fr", BCM_TX, BCM_RX, "220E25", _tyre("tyre_fr")),
+    LeafRequest("tyre_rl", BCM_TX, BCM_RX, "220E28", _tyre("tyre_rl")),
+    LeafRequest("tyre_rr", BCM_TX, BCM_RX, "220E27", _tyre("tyre_rr")),
+)
+REQ_AMBIENT = LeafRequest("ambient_temp", VCM_TX, VCM_RX, "22115D", decode_ambient)
 REQ_CHARGE_MODE = LeafRequest("charge_mode", VCM_TX, VCM_RX, "22114E", decode_charge_mode)
 
 

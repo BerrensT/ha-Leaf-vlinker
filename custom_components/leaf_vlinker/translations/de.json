@@ -208,6 +208,39 @@
           "auffaellig": "Auffällig",
           "kritisch": "Kritisch"
         }
+      },
+      "odometer": {
+        "name": "Kilometerstand"
+      },
+      "tyre_fl": {
+        "name": "Reifendruck vorne links"
+      },
+      "tyre_fr": {
+        "name": "Reifendruck vorne rechts"
+      },
+      "tyre_rl": {
+        "name": "Reifendruck hinten links"
+      },
+      "tyre_rr": {
+        "name": "Reifendruck hinten rechts"
+      },
+      "ambient_temp": {
+        "name": "Außentemperatur"
+      },
+      "trip_km": {
+        "name": "Letzte Fahrt Strecke"
+      },
+      "trip_kwh": {
+        "name": "Letzte Fahrt Energie"
+      },
+      "trip_kwh_100km": {
+        "name": "Letzte Fahrt Verbrauch"
+      },
+      "charge_kwh": {
+        "name": "Letzte Ladung in den Akku"
+      },
+      "suspicious_cells_count": {
+        "name": "Auffällige Zellen (Langzeit)"
       }
     },
     "binary_sensor": {
@@ -219,6 +252,15 @@
       },
       "battery_problem": {
         "name": "Akku-Problem"
+      },
+      "battery_hot": {
+        "name": "Akku heiß"
+      },
+      "trip_active": {
+        "name": "Fahrt läuft"
+      },
+      "charge_active": {
+        "name": "Ladung läuft"
       }
     },
     "button": {

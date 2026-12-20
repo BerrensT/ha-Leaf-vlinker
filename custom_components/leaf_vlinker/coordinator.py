@@ -16,7 +16,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import health, leaf
+from . import health, leaf, tracker
 from .const import (
     CONF_ADDRESS,
     CONF_GATE_EXTRA_ENTITY,
@@ -78,6 +78,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.history: list[dict[str, Any]] = []
         self.r_estimates: list[float] = []
         self._last_iv: tuple[float, float] | None = None
+        self.tracker = tracker.Tracker()
+        self.cell_stats: dict[str, Any] | None = None
+        self._cell_stats_at: datetime | None = None
 
     # ---------------------------------------------------------------- options
     def _opt(self, key: str, default: Any) -> Any:
@@ -126,9 +129,12 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         stored = await self._store.async_load() or {}
         self.history = stored.get("history", [])
         self.r_estimates = stored.get("r_estimates", [])
+        self.tracker = tracker.Tracker(stored.get("tracker"))
+        self.cell_stats = stored.get("cell_stats")
         last = stored.get("last", {})
         if last:
             self.data = dict(last)
+        self._merge(self._tracking_values())
         entities = [self.voltage_entity] + ([self.extra_entity] if self.extra_entity else [])
         self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
         self._evaluate()
@@ -254,6 +260,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.connected = False
             if elm is not None:
                 await elm.disconnect()
+            self._handle_events(self.tracker.session_ended(dt_util.now()))
             self._task = None
             if self.status not in (STATUS_ERROR, STATUS_LOCKED):
                 self._set_status(STATUS_SLEEPING)
@@ -296,6 +303,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         battery = await self._safe(elm, leaf.REQ_BATTERY)
         values.update(battery)
         values.update(await self._safe(elm, leaf.REQ_12V))
+        values.update(await self._safe(elm, leaf.REQ_ODO))
         if charging:
             values.update(await self._safe(elm, leaf.REQ_OBC))
         else:
@@ -304,6 +312,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             values.update(await self._safe(elm, leaf.REQ_CELLS))
             values.update(await self._safe(elm, leaf.REQ_TEMPS))
             values.update(await self._safe(elm, leaf.REQ_SHUNTS))
+            values.update(await self._safe(elm, leaf.REQ_AMBIENT))
+            for req in leaf.REQ_TYRES:
+                values.update(await self._safe(elm, req))
         if cycle % RARE_EVERY == 0:
             values.update(await self._safe(elm, leaf.REQ_SOH))
             values.update(await self._safe(elm, leaf.REQ_QC))
@@ -317,9 +328,60 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.last_success = dt_util.utcnow()
             self.last_error = None
         self._merge(values)
+        if values.get("cells_mv"):
+            self._update_cell_stats(values["cells_mv"])
         if battery:
             self._update_health()
+            self._handle_events(self.tracker.update(self.data, dt_util.now()))
         self.async_set_updated_data(self.data)
+
+    # --------------------------------------------------------------- tracking
+    def _update_cell_stats(self, cells: list[int | None]) -> None:
+        now = dt_util.utcnow()
+        if self._cell_stats_at is not None and (now - self._cell_stats_at).total_seconds() < 3600:
+            return  # at most one sample per hour so long drives don't dominate
+        self._cell_stats_at = now
+        self.cell_stats = tracker.update_cell_stats(self.cell_stats, cells)
+
+    def _tracking_values(self) -> dict[str, Any]:
+        trip = self.tracker.last_trip or {}
+        charge = self.tracker.last_charge or {}
+        sus = tracker.suspicious_cells(self.cell_stats)
+        return {
+            "trip_km": trip.get("km"),
+            "trip_kwh": trip.get("kwh"),
+            "trip_kwh_100km": trip.get("kwh_100km"),
+            "last_trip": trip or None,
+            "charge_kwh": charge.get("kwh_akku"),
+            "last_charge": charge or None,
+            "suspicious_cells": sus,
+            "suspicious_cells_count": len(sus) if self.cell_stats and self.cell_stats.get("n", 0) >= 10 else None,
+            "cell_stats_samples": (self.cell_stats or {}).get("n"),
+            "trip_active": self.tracker.trip is not None,
+            "charge_active": self.tracker.charge is not None,
+        }
+
+    def _handle_events(self, events: list[tuple[str, dict[str, Any]]]) -> None:
+        for kind, data in events:
+            self.hass.bus.async_fire(f"{DOMAIN}_{kind}", data)
+            _LOGGER.info("Leaf %s: %s", kind, data)
+        self._merge(self._tracking_values())
+        self._save()
+        if events:
+            self.async_update_listeners()
+
+    def _save(self) -> None:
+        keep = {k: v for k, v in self.data.items() if k not in ("power_on", "last_trip", "last_charge")}
+        self._store.async_delay_save(
+            lambda: {
+                "history": self.history,
+                "r_estimates": self.r_estimates,
+                "last": keep,
+                "tracker": self.tracker.as_dict(),
+                "cell_stats": self.cell_stats,
+            },
+            30,
+        )
 
     # ----------------------------------------------------------------- health
     def _track_resistance(self, volt: float, amp: float) -> None:
@@ -359,8 +421,5 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "trend_days": t_soh.get("tage"),
             }
         )
-        keep = {k: v for k, v in self.data.items() if k not in ("power_on",)}
-        self._store.async_delay_save(
-            lambda: {"history": self.history, "r_estimates": self.r_estimates, "last": keep}, 30
-        )
+        self._save()
 

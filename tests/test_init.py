@@ -25,6 +25,7 @@ def auto_enable_custom_integrations(enable_custom_integrations):
 class FakeElm:
     instances: list["FakeElm"] = []
     power_on = True
+    odo = 47540
 
     def __init__(self, device):
         self.requests: list[str] = []
@@ -51,6 +52,9 @@ class FakeElm:
             return {"charge_mode": "keine"}
         if req is leaf.REQ_SOH:
             return leaf.decode_reply(req, frames_for(b"\x61\x61" + bytes(2) + (9312).to_bytes(2, "big") + bytes(4)))
+        if req is leaf.REQ_ODO:
+            FakeElm.odo += 5
+            return {"odometer": FakeElm.odo}
         if req is leaf.REQ_QC:
             return {"qc_count": 12}
         if req is leaf.REQ_CELLS:
@@ -64,6 +68,7 @@ class FakeElm:
 def fake_elm():
     FakeElm.instances = []
     FakeElm.power_on = True
+    FakeElm.odo = 47540
     with (
         patch("custom_components.leaf_vlinker.coordinator.ElmBle", FakeElm),
         patch(
@@ -172,3 +177,26 @@ async def test_car_off_locks_until_voltage_drops(hass: HomeAssistant, fake_elm) 
     for _ in range(5):
         await hass.async_block_till_done()
     assert len(fake_elm.instances) == 2
+
+
+async def test_trip_event_on_sleep(hass: HomeAssistant, fake_elm) -> None:
+    import asyncio
+
+    events = []
+    hass.bus.async_listen("leaf_vlinker_fahrt", lambda e: events.append(e.data))
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    hass.states.async_set(V, "14.3")
+    for _ in range(5):
+        await hass.async_block_till_done()
+    await hass.services.async_call("button", "press", {"entity_id": "button.leaf_akku_jetzt_abfragen"}, blocking=True)
+    await asyncio.sleep(1.5)
+    await hass.async_block_till_done()
+    assert _st(hass, "binary_sensor.leaf_akku_fahrt_lauft") == "on"
+    assert float(_st(hass, "sensor.leaf_akku_kilometerstand")) >= 47550
+    hass.states.async_set(V, "12.5")
+    await asyncio.sleep(1.5)
+    await hass.async_block_till_done()
+    assert events and events[0]["km"] >= 5
+    assert float(_st(hass, "sensor.leaf_akku_letzte_fahrt_strecke")) >= 5
+    assert _st(hass, "binary_sensor.leaf_akku_fahrt_lauft") == "off"

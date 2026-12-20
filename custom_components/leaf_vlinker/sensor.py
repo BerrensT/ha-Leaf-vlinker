@@ -21,6 +21,7 @@ from homeassistant.const import (
     UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfPower,
+    UnitOfPressure,
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
@@ -79,6 +80,22 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _d("l1l2_count", state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:ev-plug-type1"),
     _d("aux_12v_current", native_unit_of_measurement=UnitOfElectricCurrent.AMPERE, device_class=SensorDeviceClass.CURRENT, state_class=M, entity_category=DIAG, entity_registry_enabled_default=False),
     _d("obd_voltage", native_unit_of_measurement=UnitOfElectricPotential.VOLT, device_class=SensorDeviceClass.VOLTAGE, state_class=M, entity_category=DIAG),
+    # ---- car
+    _d("odometer", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:counter"),
+    _d("tyre_fl", native_unit_of_measurement=UnitOfPressure.BAR, device_class=SensorDeviceClass.PRESSURE, state_class=M, suggested_display_precision=2, icon="mdi:tire"),
+    _d("tyre_fr", native_unit_of_measurement=UnitOfPressure.BAR, device_class=SensorDeviceClass.PRESSURE, state_class=M, suggested_display_precision=2, icon="mdi:tire"),
+    _d("tyre_rl", native_unit_of_measurement=UnitOfPressure.BAR, device_class=SensorDeviceClass.PRESSURE, state_class=M, suggested_display_precision=2, icon="mdi:tire"),
+    _d("tyre_rr", native_unit_of_measurement=UnitOfPressure.BAR, device_class=SensorDeviceClass.PRESSURE, state_class=M, suggested_display_precision=2, icon="mdi:tire"),
+    _d("ambient_temp", native_unit_of_measurement=UnitOfTemperature.CELSIUS, device_class=SensorDeviceClass.TEMPERATURE, state_class=M),
+    # ---- trips / charging
+    _d("trip_km", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, state_class=M, icon="mdi:map-marker-distance",
+       attrs=lambda d: {"fahrt": d.get("last_trip")}),
+    _d("trip_kwh", native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR, device_class=SensorDeviceClass.ENERGY, suggested_display_precision=2),
+    _d("trip_kwh_100km", native_unit_of_measurement="kWh/100km", state_class=M, suggested_display_precision=1, icon="mdi:speedometer"),
+    _d("charge_kwh", native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR, device_class=SensorDeviceClass.ENERGY, suggested_display_precision=2, icon="mdi:battery-charging",
+       attrs=lambda d: {"ladung": d.get("last_charge")}),
+    _d("suspicious_cells_count", state_class=M, icon="mdi:battery-alert",
+       attrs=lambda d: {"zellen": d.get("suspicious_cells"), "messungen": d.get("cell_stats_samples")}),
     # ---- diagnosis
     _d("health_rating", device_class=SensorDeviceClass.ENUM, options=["sehr_gut", "gut", "befriedigend", "auffaellig", "kritisch"], icon="mdi:battery-heart",
        attrs=lambda d: {"bewertung_teile": d.get("health_parts"), "befund": d.get("health_reasons"), "neu_kapazitaet_ah": d.get("new_ah")}),

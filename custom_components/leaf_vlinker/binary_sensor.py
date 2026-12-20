@@ -17,7 +17,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     c = entry.runtime_data
-    async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c)])
+    async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c), LeafHot(c), LeafFlag(c, "trip_active", "mdi:car-arrow-right"), LeafFlag(c, "charge_active", "mdi:ev-station")])
 
 
 class LeafConnected(LeafEntity, BinarySensorEntity):
@@ -76,3 +76,30 @@ class LeafProblem(LeafEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         return {"befund": self.coordinator.data.get("health_reasons")}
+
+
+class LeafHot(LeafEntity, BinarySensorEntity):
+    """Pack temperature at or above 40 °C."""
+
+    _attr_device_class = BinarySensorDeviceClass.HEAT
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "battery_hot")
+
+    @property
+    def is_on(self) -> bool | None:
+        t = self.coordinator.data.get("temp_max")
+        return None if t is None else t >= 40
+
+
+class LeafFlag(LeafEntity, BinarySensorEntity):
+    """Trip / charging session in progress (as seen by the integration)."""
+
+    def __init__(self, coordinator: LeafCoordinator, key: str, icon: str) -> None:
+        super().__init__(coordinator, key)
+        self._key = key
+        self._attr_icon = icon
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.data.get(self._key))

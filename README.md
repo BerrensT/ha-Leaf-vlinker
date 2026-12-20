@@ -26,7 +26,18 @@ Abfragen wie LeafSpy, nur direkt in HA über den vorhandenen Bluetooth-Proxy.
 | Temperatur | Mittel/min/max (Sensoren als Attribut) |
 | Laden | Ladestecker, Lademodus, Bordlader-Leistung, Zähler Schnell-/AC-Ladungen |
 | Diagnose | Akku-Gesundheit (Gesamtnote + Befund), SOH aus Kapazität, Kapazitätsbalken, Zellbalance, schwache Zellen, Innenwiderstand (Schätzung), SOH-Verlust pro Jahr, Prognose SOH 70 %, Akku-Problem (binär) |
+| Auto | Kilometerstand, Reifendruck (4×), Außentemperatur – direkt vom Auto, unabhängig von NissanConnect |
+| Fahrten | Letzte Fahrt: Strecke, Energie aus dem Akku, kWh/100 km; Fahrt läuft |
+| Laden | Letzte Ladung: kWh in den Akku, Dauer, Max-Leistung, Max-Temperatur, Ladekurve (Attribut); Ladung läuft |
+| Langzeit | Auffällige Zellen (dauerhaft niedrig oder oft die schwächste), Akku heiß (≥ 40 °C) |
 | Status | Status, Verbunden, Wach, Letzte Abfrage, Spannung OBD-Buchse |
+
+### Ereignisse für Automationen
+
+* `leaf_vlinker_fahrt`: start, ende, dauer_min, km, kwh, kwh_100km, soc_start, soc_ende, km_stand
+* `leaf_vlinker_ladung`: start, ende, dauer_min, kwh_akku, soc_start, soc_ende, typ, max_kw, max_temp, km_stand
+
+Eine Fahrt beginnt, wenn das Auto „an“ meldet, und endet beim Abschalten oder bei Ladebeginn.
 
 Werte bleiben stehen, während der Leaf schläft (auch über HA-Neustarts).
 Der SOH-Verlauf wird einmal pro Tag gespeichert; der Jahrestrend erscheint nach
