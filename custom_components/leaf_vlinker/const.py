@@ -1,0 +1,45 @@
+"""Constants for Leaf Akku (vLinker)."""
+
+from __future__ import annotations
+
+DOMAIN = "leaf_vlinker"
+
+CONF_ADDRESS = "address"
+CONF_GATE_VOLTAGE_ENTITY = "gate_voltage_entity"
+CONF_GATE_VOLTAGE_ON = "gate_voltage_on"
+CONF_GATE_VOLTAGE_OFF = "gate_voltage_off"
+CONF_GATE_EXTRA_ENTITY = "gate_extra_entity"
+CONF_START_DELAY = "start_delay"
+CONF_INTERVAL = "interval"
+CONF_NOMINAL_VOLTAGE = "nominal_voltage"
+CONF_NEW_AH = "new_ah"
+
+DEFAULT_GATE_VOLTAGE_ENTITY = "sensor.leaf_12v_spannung"
+DEFAULT_GATE_VOLTAGE_ON = 13.2
+DEFAULT_GATE_VOLTAGE_OFF = 12.9
+DEFAULT_START_DELAY = 30  # s after the car woke up
+DEFAULT_INTERVAL = 60  # s between battery reads while awake
+DEFAULT_NOMINAL_VOLTAGE = 360.0  # 96s NMC pack, used for kWh estimates
+
+# every n-th cycle the heavy groups are read (cells, temps, shunts)
+HEAVY_EVERY = 5
+# counters + SOH once per session and then every n cycles
+RARE_EVERY = 60
+
+# BLE names of ELM327 dongles that are offered in the config flow
+NAME_HINTS = ("vlink", "obd", "elm", "ios-vlink", "vgate", "lelink", "veepeak", "icar")
+
+STATUS_SLEEPING = "schlaeft"
+STATUS_WAITING = "wartet"
+STATUS_CONNECTING = "verbindet"
+STATUS_ACTIVE = "aktiv"
+STATUS_LOCKED = "gesperrt"
+STATUS_ERROR = "fehler"
+STATUSES = [
+    STATUS_SLEEPING,
+    STATUS_WAITING,
+    STATUS_CONNECTING,
+    STATUS_ACTIVE,
+    STATUS_LOCKED,
+    STATUS_ERROR,
+]

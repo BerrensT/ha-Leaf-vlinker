@@ -1,0 +1,366 @@
+"""Session handling: only talk to the Leaf while it is awake anyway."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import logging
+from typing import Any
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
+
+from . import health, leaf
+from .const import (
+    CONF_ADDRESS,
+    CONF_GATE_EXTRA_ENTITY,
+    CONF_GATE_VOLTAGE_ENTITY,
+    CONF_GATE_VOLTAGE_OFF,
+    CONF_GATE_VOLTAGE_ON,
+    CONF_INTERVAL,
+    CONF_NEW_AH,
+    CONF_NOMINAL_VOLTAGE,
+    CONF_START_DELAY,
+    DEFAULT_GATE_VOLTAGE_ENTITY,
+    DEFAULT_GATE_VOLTAGE_OFF,
+    DEFAULT_GATE_VOLTAGE_ON,
+    DEFAULT_INTERVAL,
+    DEFAULT_NOMINAL_VOLTAGE,
+    DEFAULT_START_DELAY,
+    DOMAIN,
+    HEAVY_EVERY,
+    RARE_EVERY,
+    STATUS_ACTIVE,
+    STATUS_CONNECTING,
+    STATUS_ERROR,
+    STATUS_LOCKED,
+    STATUS_SLEEPING,
+    STATUS_WAITING,
+)
+from .elm import ElmBle, ElmError, ElmNoData
+
+_LOGGER = logging.getLogger(__name__)
+
+TRUTHY = {STATE_ON, "true", "charging", "laden"}
+RETRY_DELAY = 120  # s before a new attempt after an error while the car stays awake
+
+
+class _GateClosed(Exception):
+    """The car is going to sleep: stop sending immediately."""
+
+
+class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Owns the BLE session. Data dict is merged over time."""
+
+    config_entry: ConfigEntry
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=None)
+        self.address: str = entry.data[CONF_ADDRESS]
+        self.data = {}
+        self.status = STATUS_SLEEPING
+        self.last_error: str | None = None
+        self.last_success: datetime | None = None
+        self.connected = False
+        self.gatt_info: dict[str, Any] = {}
+        self._task: asyncio.Task | None = None
+        self._unsubs: list[CALLBACK_TYPE] = []
+        self._start_timer: CALLBACK_TYPE | None = None
+        self._locked = False  # car reported "off" -> wait for gate to drop first
+        self._refresh_now = asyncio.Event()
+        self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+        self.history: list[dict[str, Any]] = []
+        self.r_estimates: list[float] = []
+        self._last_iv: tuple[float, float] | None = None
+
+    # ---------------------------------------------------------------- options
+    def _opt(self, key: str, default: Any) -> Any:
+        return self.config_entry.options.get(key, self.config_entry.data.get(key, default))
+
+    @property
+    def voltage_entity(self) -> str:
+        return self._opt(CONF_GATE_VOLTAGE_ENTITY, DEFAULT_GATE_VOLTAGE_ENTITY)
+
+    @property
+    def extra_entity(self) -> str | None:
+        return self._opt(CONF_GATE_EXTRA_ENTITY, None) or None
+
+    @property
+    def nominal_voltage(self) -> float:
+        return float(self._opt(CONF_NOMINAL_VOLTAGE, DEFAULT_NOMINAL_VOLTAGE))
+
+    def _voltage(self) -> float | None:
+        st = self.hass.states.get(self.voltage_entity)
+        if st is None or st.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
+        try:
+            return float(st.state)
+        except ValueError:
+            return None
+
+    def gate_open(self, *, keep: bool = False) -> bool:
+        """True when the car is awake on its own (DC/DC on or charging).
+
+        ``keep`` uses the lower switch-off threshold (hysteresis) for a running session.
+        """
+        extra = self.extra_entity
+        if extra:
+            st = self.hass.states.get(extra)
+            if st is not None and st.state.lower() in TRUTHY:
+                return True
+        v = self._voltage()
+        if v is None:
+            return False  # no information -> never risk waking the car
+        limit = self._opt(CONF_GATE_VOLTAGE_OFF if keep else CONF_GATE_VOLTAGE_ON,
+                          DEFAULT_GATE_VOLTAGE_OFF if keep else DEFAULT_GATE_VOLTAGE_ON)
+        return v >= float(limit)
+
+    # -------------------------------------------------------------- lifecycle
+    async def async_start(self) -> None:
+        stored = await self._store.async_load() or {}
+        self.history = stored.get("history", [])
+        self.r_estimates = stored.get("r_estimates", [])
+        last = stored.get("last", {})
+        if last:
+            self.data = dict(last)
+        entities = [self.voltage_entity] + ([self.extra_entity] if self.extra_entity else [])
+        self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
+        self._evaluate()
+
+    async def async_stop(self) -> None:
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        self._cancel_timer()
+        await self._stop_session()
+
+    @callback
+    def _on_gate_change(self, _event: Event[EventStateChangedData]) -> None:
+        self._evaluate()
+
+    @callback
+    def _evaluate(self) -> None:
+        running = self._task is not None and not self._task.done()
+        if running:
+            return  # the session loop checks the gate itself
+        if self._locked:
+            if not self.gate_open(keep=True):
+                self._locked = False
+                self._set_status(STATUS_SLEEPING)
+            return
+        if self.gate_open():
+            if self._start_timer is None:
+                delay = int(self._opt(CONF_START_DELAY, DEFAULT_START_DELAY))
+                if self.status == STATUS_ERROR:
+                    delay = max(delay, RETRY_DELAY)  # keep the error visible meanwhile
+                else:
+                    self._set_status(STATUS_WAITING)
+                self._start_timer = async_call_later(self.hass, delay, self._delayed_start)
+        else:
+            self._cancel_timer()
+            if self.status != STATUS_ERROR:
+                self._set_status(STATUS_SLEEPING)
+
+    @callback
+    def _delayed_start(self, _now: datetime) -> None:
+        self._start_timer = None
+        if self.gate_open() and not self._locked:
+            self._task = self.config_entry.async_create_background_task(
+                self.hass, self._session(), f"{DOMAIN}_session"
+            )
+        else:
+            self._set_status(STATUS_SLEEPING)
+
+    def _cancel_timer(self) -> None:
+        if self._start_timer is not None:
+            self._start_timer()
+            self._start_timer = None
+
+    async def _stop_session(self) -> None:
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    async def async_request_poll(self) -> bool:
+        """Button: poll now, but only if the car is awake. Never wakes the car."""
+        if self._task is not None and not self._task.done():
+            self._refresh_now.set()
+            return True
+        if self.gate_open(keep=True) and not self._locked:
+            self._cancel_timer()
+            self._task = self.config_entry.async_create_background_task(
+                self.hass, self._session(), f"{DOMAIN}_session"
+            )
+            return True
+        _LOGGER.info("Leaf schläft laut %s – keine Abfrage, um ihn nicht zu wecken", self.voltage_entity)
+        return False
+
+    # ---------------------------------------------------------------- session
+    def _set_status(self, status: str) -> None:
+        if status != self.status:
+            self.status = status
+            self.async_update_listeners()
+
+    def _merge(self, values: dict[str, Any]) -> None:
+        self.data = {**self.data, **values}
+
+    async def _session(self) -> None:
+        elm: ElmBle | None = None
+        cycle = 0
+        try:
+            self._set_status(STATUS_CONNECTING)
+            device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
+            if device is None:
+                raise ElmError("vLinker nicht in Reichweite eines verbindbaren Bluetooth-Adapters/Proxys")
+            self._last_iv = None
+            elm = ElmBle(device)
+            await elm.connect()
+            self.gatt_info = elm.gatt_info
+            self.connected = True
+            self._set_status(STATUS_ACTIVE)
+            interval = int(self._opt(CONF_INTERVAL, DEFAULT_INTERVAL))
+
+            while self.gate_open(keep=True):
+                try:
+                    await self._cycle(elm, cycle)
+                except _GateClosed:
+                    break
+                if self._locked:
+                    break
+                cycle += 1
+                self._refresh_now.clear()
+                # sleep in small steps so we react quickly when the car goes to sleep
+                for _ in range(interval):
+                    if self._refresh_now.is_set() or not self.gate_open(keep=True):
+                        break
+                    await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            self.last_error = f"{type(err).__name__}: {err}"
+            _LOGGER.warning("Leaf-Abfrage abgebrochen: %s", self.last_error)
+            self._set_status(STATUS_ERROR)
+        finally:
+            self.connected = False
+            if elm is not None:
+                await elm.disconnect()
+            self._task = None
+            if self.status not in (STATUS_ERROR, STATUS_LOCKED):
+                self._set_status(STATUS_SLEEPING)
+            self.async_update_listeners()
+            # re-arm: retries after an error while awake, or waits for the next wake
+            self.hass.loop.call_soon(self._evaluate)
+
+    async def _safe(self, elm: ElmBle, req: leaf.LeafRequest) -> dict[str, Any]:
+        if not self.gate_open(keep=True):
+            raise _GateClosed
+        try:
+            return await elm.request(req)
+        except ElmNoData:
+            _LOGGER.debug("%s: keine Antwort", req.key)
+        except (leaf.DecodeError, ElmError) as err:
+            _LOGGER.debug("%s: %s", req.key, err)
+        return {}
+
+    async def _cycle(self, elm: ElmBle, cycle: int) -> None:
+        values: dict[str, Any] = {}
+        try:
+            values["obd_voltage"] = await elm.read_voltage()
+        except ElmError:
+            pass
+
+        # Is the car really on or charging? Otherwise stop and lock.
+        state: dict[str, Any] = {}
+        for req in (leaf.REQ_POWER, leaf.REQ_CHARGE_MODE, leaf.REQ_PLUG):
+            state.update(await self._safe(elm, req))
+        values.update(state)
+        car_on = state.get("power_on")
+        charging = state.get("charge_mode") not in (None, "keine", "unbekannt")
+        if car_on is False and not charging:
+            _LOGGER.info("Leaf meldet 'aus' und lädt nicht – Verbindung beendet bis zum nächsten Aufwachen")
+            self._locked = True
+            self._merge(values)
+            self._set_status(STATUS_LOCKED)
+            return
+
+        battery = await self._safe(elm, leaf.REQ_BATTERY)
+        values.update(battery)
+        values.update(await self._safe(elm, leaf.REQ_12V))
+        if charging:
+            values.update(await self._safe(elm, leaf.REQ_OBC))
+        else:
+            values["obc_power"] = 0
+        if cycle % HEAVY_EVERY == 0:
+            values.update(await self._safe(elm, leaf.REQ_CELLS))
+            values.update(await self._safe(elm, leaf.REQ_TEMPS))
+            values.update(await self._safe(elm, leaf.REQ_SHUNTS))
+        if cycle % RARE_EVERY == 0:
+            values.update(await self._safe(elm, leaf.REQ_SOH))
+            values.update(await self._safe(elm, leaf.REQ_QC))
+            values.update(await self._safe(elm, leaf.REQ_L1L2))
+
+        if battery:
+            ah = battery["capacity_ah"]
+            values["capacity_kwh"] = round(ah * self.nominal_voltage / 1000.0, 2)
+            values["energy_kwh"] = round(values["capacity_kwh"] * battery["soc"] / 100.0, 2)
+            self._track_resistance(battery["hv_voltage"], battery["hv_current"])
+            self.last_success = dt_util.utcnow()
+            self.last_error = None
+        self._merge(values)
+        if battery:
+            self._update_health()
+        self.async_set_updated_data(self.data)
+
+    # ----------------------------------------------------------------- health
+    def _track_resistance(self, volt: float, amp: float) -> None:
+        if self._last_iv is not None:
+            r = health.resistance_pair(self._last_iv, (volt, amp))
+            if r is not None:
+                self.r_estimates = (self.r_estimates + [r])[-100:]
+        self._last_iv = (volt, amp)
+
+    @property
+    def resistance(self) -> float | None:
+        if len(self.r_estimates) < 5:
+            return None
+        return round(health.median(self.r_estimates), 1)
+
+    def _update_health(self) -> None:
+        new_ah = float(self._opt(CONF_NEW_AH, 0)) or None
+        diag = health.diagnose(self.data, new_ah, self.resistance, health.trend(self.history, "soh"))
+        self._merge(diag)
+        sample = {
+            "soh": diag["soh_best"],
+            "ah": self.data.get("capacity_ah"),
+            "hx": self.data.get("hx"),
+            "delta_mv": self.data.get("cell_delta_mv"),
+            "temp": self.data.get("temp_avg"),
+            "r_mohm": self.resistance,
+        }
+        self.history = health.add_daily(self.history, dt_util.now().date(), sample)
+        t_soh = health.trend(self.history, "soh")
+        t_ah = health.trend(self.history, "ah")
+        self._merge(
+            {
+                "internal_resistance": self.resistance,
+                "soh_trend_year": t_soh.get("pro_jahr"),
+                "soh_forecast_70": t_soh.get("prognose_70"),
+                "ah_trend_year": t_ah.get("pro_jahr"),
+                "trend_days": t_soh.get("tage"),
+            }
+        )
+        keep = {k: v for k, v in self.data.items() if k not in ("power_on",)}
+        self._store.async_delay_save(
+            lambda: {"history": self.history, "r_estimates": self.r_estimates, "last": keep}, 30
+        )
+

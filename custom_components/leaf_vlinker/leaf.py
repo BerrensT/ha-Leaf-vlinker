@@ -1,0 +1,273 @@
+"""Nissan Leaf diagnostic requests and decoders (pure Python, no HA imports).
+
+Facts about the requests and byte positions come from public Leaf CAN
+documentation (Dala's Leaf CAN sheets, the OVMS Nissan Leaf module) and
+LeafSpy captures. ``payload`` in every decoder is the reassembled ISO-TP
+payload WITHOUT the positive-response header (``61 01`` / ``62 12 03`` ...).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+# CAN ids
+LBC_TX = "79B"  # Li-ion battery controller (BMS)
+LBC_RX = "7BB"
+VCM_TX = "797"  # vehicle control module / charger
+VCM_RX = "79A"
+
+NUM_CELLS = 96
+
+
+class DecodeError(ValueError):
+    """Raised when a reply cannot be decoded."""
+
+
+@dataclass(frozen=True)
+class LeafRequest:
+    """One diagnostic request."""
+
+    key: str
+    tx: str
+    rx: str
+    request: str  # hex string, e.g. "2101"
+    decoder: Callable[[bytes], dict[str, Any]]
+
+    @property
+    def response_prefix(self) -> bytes:
+        req = bytes.fromhex(self.request)
+        return bytes([req[0] + 0x40]) + req[1:]
+
+
+def _u(data: bytes, start: int, length: int) -> int:
+    return int.from_bytes(data[start : start + length], "big", signed=False)
+
+
+def _s(data: bytes, start: int, length: int) -> int:
+    return int.from_bytes(data[start : start + length], "big", signed=True)
+
+
+# --------------------------------------------------------------------- 21 01
+def decode_battery(p: bytes) -> dict[str, Any]:
+    """LBC group 1: current, pack voltage, SOC, Hx, Ah.
+
+    ZE1 (40/62 kWh, 2018+) answers 51 bytes, AZE0/ZE0 39 or 41 bytes.
+    """
+    n = len(p)
+    if n >= 51:  # ZE1
+        hx_raw, soc_raw, ah_raw = _u(p, 28, 2), _u(p, 31, 3), _u(p, 35, 3)
+        hx = hx_raw / 102.4
+        generation = "ZE1"
+    elif n >= 39:  # ZE0 / AZE0
+        hx_raw, soc_raw, ah_raw = _u(p, 26, 2), _u(p, 29, 3), _u(p, 33, 3)
+        hx = hx_raw / 100.0
+        generation = "AZE0"
+    else:
+        raise DecodeError(f"21 01: unexpected length {n}")
+
+    out: dict[str, Any] = {
+        "generation": generation,
+        "hv_current": round(_s(p, 0, 4) / 1024.0, 2),
+        "hv_voltage": round(_u(p, 18, 2) / 100.0, 2),
+        "hx": round(hx, 2),
+        "soc": round(soc_raw / 10000.0, 2),
+        "capacity_ah": round(ah_raw / 10000.0, 2),
+    }
+    out["hv_power"] = round(out["hv_current"] * out["hv_voltage"] / 1000.0, 2)
+    if not 0 <= out["soc"] <= 105 or not 0 < out["capacity_ah"] < 250:
+        raise DecodeError(f"21 01: implausible values {out}")
+    return out
+
+
+# --------------------------------------------------------------------- 21 02
+def decode_cells(p: bytes) -> dict[str, Any]:
+    """LBC group 2: 96 cell voltages (mV), then pack and bus voltage."""
+    if len(p) < NUM_CELLS * 2:
+        raise DecodeError(f"21 02: unexpected length {len(p)}")
+    cells: list[int | None] = []
+    for i in range(NUM_CELLS):
+        mv = _u(p, i * 2, 2)
+        cells.append(mv if 2000 <= mv <= 4500 else None)
+    valid = [c for c in cells if c is not None]
+    if len(valid) < NUM_CELLS // 2:
+        raise DecodeError("21 02: too few valid cells")
+    vmin, vmax = min(valid), max(valid)
+    out: dict[str, Any] = {
+        "cells_mv": cells,
+        "cell_min_mv": vmin,
+        "cell_max_mv": vmax,
+        "cell_avg_mv": round(sum(valid) / len(valid), 1),
+        "cell_delta_mv": vmax - vmin,
+        "cell_min_no": cells.index(vmin) + 1,
+        "cell_max_no": cells.index(vmax) + 1,
+    }
+    if len(p) >= NUM_CELLS * 2 + 2:
+        out["pack_voltage_cells"] = round(_u(p, 192, 2) / 100.0, 2)
+    return out
+
+
+# --------------------------------------------------------------------- 21 04
+def decode_temps(p: bytes) -> dict[str, Any]:
+    """LBC group 4: up to 4 pack thermistors (raw, °C byte)."""
+    if len(p) < 12:
+        raise DecodeError(f"21 04: unexpected length {len(p)}")
+    temps: list[int | None] = []
+    for i in range(4):
+        raw = _u(p, i * 3, 2)
+        t = p[i * 3 + 2]
+        if raw == 0xFFFF or t == 0xFF:
+            temps.append(None)
+        else:
+            temps.append(t - 256 if t > 127 else t)
+    valid = [t for t in temps if t is not None]
+    if not valid:
+        raise DecodeError("21 04: no valid temperatures")
+    return {
+        "temps": temps,
+        "temp_min": min(valid),
+        "temp_max": max(valid),
+        "temp_avg": round(sum(valid) / len(valid), 1),
+    }
+
+
+# --------------------------------------------------------------------- 21 06
+def decode_shunts(p: bytes) -> dict[str, Any]:
+    """LBC group 6: balancing shunts, 4 cells per byte (order 8-4-2-1)."""
+    if len(p) < 24:
+        raise DecodeError(f"21 06: unexpected length {len(p)}")
+    active = []
+    for i in range(24):
+        for bit, mask in enumerate((0x08, 0x04, 0x02, 0x01)):
+            if p[i] & mask:
+                active.append(i * 4 + bit + 1)
+    return {"shunts_active": active, "shunts_count": len(active)}
+
+
+# --------------------------------------------------------------------- 21 61
+def decode_soh(p: bytes) -> dict[str, Any]:
+    """LBC group 0x61 (ZE1 only): SOH as shown by the car (/100 %)."""
+    if len(p) < 4:
+        raise DecodeError(f"21 61: unexpected length {len(p)}")
+    soh = _u(p, 2, 2) / 100.0
+    if not 0 < soh <= 110:
+        raise DecodeError(f"21 61: implausible SOH {soh}")
+    return {"soh": round(soh, 2)}
+
+
+# --------------------------------------------------------------------- VCM
+def _counter(key: str) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        if len(p) < 2:
+            raise DecodeError(f"{key}: unexpected length {len(p)}")
+        v = _u(p, 0, 2)
+        if v == 0xFFFF:
+            raise DecodeError(f"{key}: not available")
+        return {key: v}
+
+    return dec
+
+
+def decode_12v_current(p: bytes) -> dict[str, Any]:
+    if len(p) < 2:
+        raise DecodeError("12V current: short reply")
+    return {"aux_12v_current": round(_s(p, 0, 2) / 256.0, 2)}
+
+
+def decode_obc_power(p: bytes) -> dict[str, Any]:
+    if len(p) < 2:
+        raise DecodeError("OBC power: short reply")
+    return {"obc_power": _s(p, 0, 2) * 100}
+
+
+def decode_power_switch(p: bytes) -> dict[str, Any]:
+    if len(p) < 1:
+        raise DecodeError("power switch: short reply")
+    return {"power_on": bool(p[0] & 0x80)}
+
+
+def decode_plug_state(p: bytes) -> dict[str, Any]:
+    if len(p) < 1:
+        raise DecodeError("plug: short reply")
+    return {"plug_state": {0: "nicht_gesteckt", 1: "teilweise", 2: "gesteckt"}.get(p[0], "unbekannt")}
+
+
+def decode_charge_mode(p: bytes) -> dict[str, Any]:
+    if len(p) < 1:
+        raise DecodeError("charge mode: short reply")
+    return {
+        "charge_mode": {0: "keine", 1: "ac_l1", 2: "ac_l2", 3: "dc_schnell"}.get(p[0], "unbekannt")
+    }
+
+
+REQ_BATTERY = LeafRequest("battery", LBC_TX, LBC_RX, "2101", decode_battery)
+REQ_CELLS = LeafRequest("cells", LBC_TX, LBC_RX, "2102", decode_cells)
+REQ_TEMPS = LeafRequest("temps", LBC_TX, LBC_RX, "2104", decode_temps)
+REQ_SHUNTS = LeafRequest("shunts", LBC_TX, LBC_RX, "2106", decode_shunts)
+REQ_SOH = LeafRequest("soh", LBC_TX, LBC_RX, "2161", decode_soh)
+REQ_QC = LeafRequest("qc_count", VCM_TX, VCM_RX, "221203", _counter("qc_count"))
+REQ_L1L2 = LeafRequest("l1l2_count", VCM_TX, VCM_RX, "221205", _counter("l1l2_count"))
+REQ_12V = LeafRequest("aux_12v", VCM_TX, VCM_RX, "221183", decode_12v_current)
+REQ_OBC = LeafRequest("obc_power", VCM_TX, VCM_RX, "221236", decode_obc_power)
+REQ_PLUG = LeafRequest("plug_state", VCM_TX, VCM_RX, "221234", decode_plug_state)
+REQ_POWER = LeafRequest("power_on", VCM_TX, VCM_RX, "221304", decode_power_switch)
+REQ_CHARGE_MODE = LeafRequest("charge_mode", VCM_TX, VCM_RX, "22114E", decode_charge_mode)
+
+
+# --------------------------------------------------------------- ISO-TP / ELM
+def parse_elm_lines(lines: list[str], rx: str) -> list[bytes]:
+    """Turn ELM327 output (ATH1 ATS0, CAN 11 bit) into raw CAN frames from ``rx``."""
+    frames: list[bytes] = []
+    rx = rx.upper()
+    for raw in lines:
+        line = raw.strip().replace(" ", "").upper()
+        if len(line) < 5 or not line.startswith(rx):
+            continue
+        data = line[3:]
+        if len(data) % 2:
+            continue
+        try:
+            frames.append(bytes.fromhex(data))
+        except ValueError:
+            continue
+    return frames
+
+
+def reassemble_isotp(frames: list[bytes]) -> bytes:
+    """Reassemble ISO-TP single/first/consecutive frames into one payload."""
+    if not frames:
+        raise DecodeError("no frames")
+    first = frames[0]
+    pci = first[0] >> 4
+    if pci == 0:  # single frame
+        length = first[0] & 0x0F
+        return bytes(first[1 : 1 + length])
+    if pci != 1:
+        raise DecodeError(f"unexpected first PCI {first[0]:02X}")
+    length = ((first[0] & 0x0F) << 8) | first[1]
+    payload = bytearray(first[2:])
+    expected_seq = 1
+    for fr in frames[1:]:
+        if fr[0] >> 4 != 2:
+            continue
+        seq = fr[0] & 0x0F
+        if seq != expected_seq:
+            raise DecodeError(f"ISO-TP sequence {seq} != {expected_seq}")
+        payload.extend(fr[1:])
+        expected_seq = (expected_seq + 1) & 0x0F
+        if len(payload) >= length:
+            break
+    if len(payload) < length:
+        raise DecodeError(f"ISO-TP incomplete {len(payload)}/{length}")
+    return bytes(payload[:length])
+
+
+def decode_reply(req: LeafRequest, lines: list[str]) -> dict[str, Any]:
+    """Parse ELM lines for ``req`` and run its decoder."""
+    payload = reassemble_isotp(parse_elm_lines(lines, req.rx))
+    prefix = req.response_prefix
+    if payload[:1] == b"\x7f":
+        raise DecodeError(f"{req.key}: negative response {payload.hex()}")
+    if not payload.startswith(prefix):
+        raise DecodeError(f"{req.key}: unexpected reply {payload[:4].hex()}")
+    return req.decoder(payload[len(prefix) :])

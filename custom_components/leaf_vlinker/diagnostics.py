@@ -1,0 +1,25 @@
+"""Diagnostics download (Settings → Devices → Leaf Akku → Download diagnostics)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+
+from . import LeafConfigEntry
+
+
+async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: LeafConfigEntry) -> dict[str, Any]:
+    c = entry.runtime_data
+    return {
+        "options": dict(entry.options),
+        "status": c.status,
+        "last_error": c.last_error,
+        "last_success": c.last_success.isoformat() if c.last_success else None,
+        "gate_open": c.gate_open(),
+        "dongle": c.gatt_info,
+        "data": c.data,
+        "history_days": len(c.history),
+        "history_last_30": c.history[-30:],
+        "resistance_estimates": c.r_estimates[-30:],
+    }

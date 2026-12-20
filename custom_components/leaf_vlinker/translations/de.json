@@ -1,0 +1,230 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "vLinker auswählen",
+        "description": "Gefundene OBD-Dongles in Reichweite eines Bluetooth-Proxys.",
+        "data": {
+          "address": "Gerät"
+        }
+      },
+      "manual": {
+        "title": "Bluetooth-Adresse",
+        "data": {
+          "address": "MAC-Adresse (AA:BB:CC:DD:EE:FF)"
+        }
+      },
+      "confirm": {
+        "description": "OBD-Dongle {name} einrichten?"
+      },
+      "gate": {
+        "title": "Wann darf abgefragt werden?",
+        "description": "Der Leaf wird nie geweckt. Verbunden wird nur, wenn er ohnehin wach ist.",
+        "data": {
+          "gate_voltage_entity": "12-V-Spannungssensor (Victron)",
+          "gate_voltage_on": "Wach ab (V)",
+          "gate_voltage_off": "Schlafend unter (V)",
+          "gate_extra_entity": "Zusätzlich wach, wenn diese Entität an/lädt ist (optional)",
+          "start_delay": "Wartezeit nach dem Aufwachen (s)",
+          "interval": "Abfrageintervall während der Leaf wach ist (s)",
+          "nominal_voltage": "Nennspannung des Akkus für kWh-Schätzung (V)",
+          "new_ah": "Kapazität neu (Ah, 0 = automatisch)"
+        },
+        "data_description": {
+          "gate_voltage_on": "Läuft der DC/DC-Wandler (Auto an oder lädt), liegt die 12-V-Batterie über ~13,5 V. Erst dann wird verbunden.",
+          "gate_voltage_off": "Fällt die Spannung darunter, wird sofort getrennt.",
+          "new_ah": "40-kWh-Leaf: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
+        }
+      }
+    },
+    "error": {
+      "invalid_address": "Ungültige Adresse"
+    },
+    "abort": {
+      "already_configured": "Dieser Dongle ist schon eingerichtet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Leaf Akku – Einstellungen",
+        "data": {
+          "gate_voltage_entity": "12-V-Spannungssensor (Victron)",
+          "gate_voltage_on": "Wach ab (V)",
+          "gate_voltage_off": "Schlafend unter (V)",
+          "gate_extra_entity": "Zusätzlich wach, wenn diese Entität an/lädt ist (optional)",
+          "start_delay": "Wartezeit nach dem Aufwachen (s)",
+          "interval": "Abfrageintervall während der Leaf wach ist (s)",
+          "nominal_voltage": "Nennspannung des Akkus für kWh-Schätzung (V)",
+          "new_ah": "Kapazität neu (Ah, 0 = automatisch)"
+        },
+        "data_description": {
+          "gate_voltage_on": "Läuft der DC/DC-Wandler (Auto an oder lädt), liegt die 12-V-Batterie über ~13,5 V. Erst dann wird verbunden.",
+          "gate_voltage_off": "Fällt die Spannung darunter, wird sofort getrennt.",
+          "new_ah": "40-kWh-Leaf: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "soc": {
+        "name": "Ladestand (BMS)"
+      },
+      "soh": {
+        "name": "SOH"
+      },
+      "hx": {
+        "name": "Hx"
+      },
+      "capacity_ah": {
+        "name": "Kapazität"
+      },
+      "capacity_kwh": {
+        "name": "Kapazität geschätzt"
+      },
+      "energy_kwh": {
+        "name": "Energie verfügbar geschätzt"
+      },
+      "hv_voltage": {
+        "name": "Akkuspannung"
+      },
+      "hv_current": {
+        "name": "Akkustrom"
+      },
+      "hv_power": {
+        "name": "Akkuleistung"
+      },
+      "obc_power": {
+        "name": "Ladeleistung (Bordlader)"
+      },
+      "cell_delta_mv": {
+        "name": "Zellspannung Differenz"
+      },
+      "cell_min_mv": {
+        "name": "Zellspannung min"
+      },
+      "cell_max_mv": {
+        "name": "Zellspannung max"
+      },
+      "cell_avg_mv": {
+        "name": "Zellspannung Mittel"
+      },
+      "shunts_count": {
+        "name": "Zellen im Balancing"
+      },
+      "temp_avg": {
+        "name": "Akkutemperatur"
+      },
+      "temp_min": {
+        "name": "Akkutemperatur min"
+      },
+      "temp_max": {
+        "name": "Akkutemperatur max"
+      },
+      "qc_count": {
+        "name": "Schnellladungen (CHAdeMO)"
+      },
+      "l1l2_count": {
+        "name": "AC-Ladungen"
+      },
+      "aux_12v_current": {
+        "name": "12-V-Strom (Auto)"
+      },
+      "obd_voltage": {
+        "name": "Spannung OBD-Buchse"
+      },
+      "last_update": {
+        "name": "Letzte Abfrage"
+      },
+      "cell": {
+        "name": "Zelle {n}"
+      },
+      "status": {
+        "name": "Status",
+        "state": {
+          "schlaeft": "Schläft",
+          "wartet": "Wartet",
+          "verbindet": "Verbindet",
+          "aktiv": "Aktiv",
+          "gesperrt": "Auto aus (gesperrt)",
+          "fehler": "Fehler"
+        }
+      },
+      "plug_state": {
+        "name": "Ladestecker",
+        "state": {
+          "nicht_gesteckt": "Nicht gesteckt",
+          "teilweise": "Teilweise",
+          "gesteckt": "Gesteckt",
+          "unbekannt": "Unbekannt"
+        }
+      },
+      "charge_mode": {
+        "name": "Lademodus",
+        "state": {
+          "keine": "Lädt nicht",
+          "ac_l1": "AC (Schuko)",
+          "ac_l2": "AC (Wallbox)",
+          "dc_schnell": "DC-Schnellladen",
+          "unbekannt": "Unbekannt"
+        }
+      },
+      "soh_calc": {
+        "name": "SOH aus Kapazität"
+      },
+      "capacity_bars": {
+        "name": "Kapazitätsbalken"
+      },
+      "weak_cells_count": {
+        "name": "Schwache Zellen"
+      },
+      "internal_resistance": {
+        "name": "Innenwiderstand geschätzt"
+      },
+      "soh_trend_year": {
+        "name": "SOH-Verlust pro Jahr"
+      },
+      "soh_forecast_70": {
+        "name": "Prognose SOH 70 %"
+      },
+      "health_rating": {
+        "name": "Akku-Gesundheit",
+        "state": {
+          "sehr_gut": "Sehr gut",
+          "gut": "Gut",
+          "befriedigend": "Befriedigend",
+          "auffaellig": "Auffällig",
+          "kritisch": "Kritisch"
+        }
+      },
+      "balance_rating": {
+        "name": "Zellbalance",
+        "state": {
+          "sehr_gut": "Sehr gut",
+          "gut": "Gut",
+          "befriedigend": "Befriedigend",
+          "auffaellig": "Auffällig",
+          "kritisch": "Kritisch"
+        }
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "name": "Verbunden"
+      },
+      "awake": {
+        "name": "Wach"
+      },
+      "battery_problem": {
+        "name": "Akku-Problem"
+      }
+    },
+    "button": {
+      "poll_now": {
+        "name": "Jetzt abfragen"
+      }
+    }
+  }
+}

@@ -1,0 +1,230 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Select dongle",
+        "description": "OBD dongles in range of a Bluetooth proxy.",
+        "data": {
+          "address": "Device"
+        }
+      },
+      "manual": {
+        "title": "Bluetooth address",
+        "data": {
+          "address": "MAC address"
+        }
+      },
+      "confirm": {
+        "description": "Set up OBD dongle {name}?"
+      },
+      "gate": {
+        "title": "When may the car be polled?",
+        "description": "The car is never woken up.",
+        "data": {
+          "gate_voltage_entity": "12 V voltage sensor",
+          "gate_voltage_on": "Awake from (V)",
+          "gate_voltage_off": "Asleep below (V)",
+          "gate_extra_entity": "Also awake when this entity is on (optional)",
+          "start_delay": "Delay after wake (s)",
+          "interval": "Poll interval while awake (s)",
+          "nominal_voltage": "Nominal pack voltage (V)",
+          "new_ah": "New capacity (Ah, 0 = auto)"
+        },
+        "data_description": {
+          "gate_voltage_on": "With the DC/DC converter running (car on or charging) the 12 V battery sits above ~13.5 V.",
+          "gate_voltage_off": "Disconnect immediately below this voltage.",
+          "new_ah": "40 kWh: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
+        }
+      }
+    },
+    "error": {
+      "invalid_address": "Invalid address"
+    },
+    "abort": {
+      "already_configured": "Already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Leaf battery options",
+        "data": {
+          "gate_voltage_entity": "12 V voltage sensor",
+          "gate_voltage_on": "Awake from (V)",
+          "gate_voltage_off": "Asleep below (V)",
+          "gate_extra_entity": "Also awake when this entity is on (optional)",
+          "start_delay": "Delay after wake (s)",
+          "interval": "Poll interval while awake (s)",
+          "nominal_voltage": "Nominal pack voltage (V)",
+          "new_ah": "New capacity (Ah, 0 = auto)"
+        },
+        "data_description": {
+          "gate_voltage_on": "With the DC/DC converter running (car on or charging) the 12 V battery sits above ~13.5 V.",
+          "gate_voltage_off": "Disconnect immediately below this voltage.",
+          "new_ah": "40 kWh: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "soc": {
+        "name": "State of charge (BMS)"
+      },
+      "soh": {
+        "name": "SOH"
+      },
+      "hx": {
+        "name": "Hx"
+      },
+      "capacity_ah": {
+        "name": "Capacity"
+      },
+      "capacity_kwh": {
+        "name": "Capacity estimated"
+      },
+      "energy_kwh": {
+        "name": "Energy available estimated"
+      },
+      "hv_voltage": {
+        "name": "Pack voltage"
+      },
+      "hv_current": {
+        "name": "Pack current"
+      },
+      "hv_power": {
+        "name": "Pack power"
+      },
+      "obc_power": {
+        "name": "Charging power (OBC)"
+      },
+      "cell_delta_mv": {
+        "name": "Cell voltage delta"
+      },
+      "cell_min_mv": {
+        "name": "Cell voltage min"
+      },
+      "cell_max_mv": {
+        "name": "Cell voltage max"
+      },
+      "cell_avg_mv": {
+        "name": "Cell voltage average"
+      },
+      "shunts_count": {
+        "name": "Cells balancing"
+      },
+      "temp_avg": {
+        "name": "Pack temperature"
+      },
+      "temp_min": {
+        "name": "Pack temperature min"
+      },
+      "temp_max": {
+        "name": "Pack temperature max"
+      },
+      "qc_count": {
+        "name": "Quick charges"
+      },
+      "l1l2_count": {
+        "name": "AC charges"
+      },
+      "aux_12v_current": {
+        "name": "12 V current (car)"
+      },
+      "obd_voltage": {
+        "name": "OBD port voltage"
+      },
+      "last_update": {
+        "name": "Last poll"
+      },
+      "cell": {
+        "name": "Cell {n}"
+      },
+      "status": {
+        "name": "Status",
+        "state": {
+          "schlaeft": "Asleep",
+          "wartet": "Waiting",
+          "verbindet": "Connecting",
+          "aktiv": "Active",
+          "gesperrt": "Car off (locked)",
+          "fehler": "Error"
+        }
+      },
+      "plug_state": {
+        "name": "Charge plug",
+        "state": {
+          "nicht_gesteckt": "Unplugged",
+          "teilweise": "Partial",
+          "gesteckt": "Plugged",
+          "unbekannt": "Unknown"
+        }
+      },
+      "charge_mode": {
+        "name": "Charge mode",
+        "state": {
+          "keine": "Not charging",
+          "ac_l1": "AC L1",
+          "ac_l2": "AC L2",
+          "dc_schnell": "DC quick charge",
+          "unbekannt": "Unknown"
+        }
+      },
+      "soh_calc": {
+        "name": "SOH from capacity"
+      },
+      "capacity_bars": {
+        "name": "Capacity bars"
+      },
+      "weak_cells_count": {
+        "name": "Weak cells"
+      },
+      "internal_resistance": {
+        "name": "Internal resistance estimated"
+      },
+      "soh_trend_year": {
+        "name": "SOH change per year"
+      },
+      "soh_forecast_70": {
+        "name": "Forecast SOH 70 %"
+      },
+      "health_rating": {
+        "name": "Battery health",
+        "state": {
+          "sehr_gut": "Very good",
+          "gut": "Good",
+          "befriedigend": "Fair",
+          "auffaellig": "Noticeable",
+          "kritisch": "Critical"
+        }
+      },
+      "balance_rating": {
+        "name": "Cell balance",
+        "state": {
+          "sehr_gut": "Very good",
+          "gut": "Good",
+          "befriedigend": "Fair",
+          "auffaellig": "Noticeable",
+          "kritisch": "Critical"
+        }
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "name": "Connected"
+      },
+      "awake": {
+        "name": "Awake"
+      },
+      "battery_problem": {
+        "name": "Battery problem"
+      }
+    },
+    "button": {
+      "poll_now": {
+        "name": "Poll now"
+      }
+    }
+  }
+}

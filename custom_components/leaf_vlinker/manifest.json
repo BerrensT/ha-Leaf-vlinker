@@ -1,0 +1,31 @@
+{
+  "domain": "leaf_vlinker",
+  "name": "Leaf Akku (vLinker)",
+  "bluetooth": [
+    {
+      "local_name": "vLinker*",
+      "connectable": true
+    },
+    {
+      "local_name": "IOS-Vlink*",
+      "connectable": true
+    },
+    {
+      "local_name": "OBDBLE*",
+      "connectable": true
+    }
+  ],
+  "codeowners": [
+    "@BerrensT"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
+  "documentation": "https://github.com/BerrensT/ha-leaf-vlinker",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/BerrensT/ha-leaf-vlinker/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

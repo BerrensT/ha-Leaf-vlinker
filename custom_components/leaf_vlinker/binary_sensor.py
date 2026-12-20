@@ -1,0 +1,78 @@
+"""Binary sensors for Leaf Akku (vLinker)."""
+
+from __future__ import annotations
+
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.const import EntityCategory
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import LeafConfigEntry
+from .coordinator import LeafCoordinator
+from .entity import LeafEntity
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
+    c = entry.runtime_data
+    async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c)])
+
+
+class LeafConnected(LeafEntity, BinarySensorEntity):
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "connected")
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.connected
+
+
+class LeafAwake(LeafEntity, BinarySensorEntity):
+    """Whether the gate (12 V sensor) says the car is awake on its own."""
+
+    _attr_icon = "mdi:car-electric"
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "awake")
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.gate_open(keep=self.coordinator.connected)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        entities = [self.coordinator.voltage_entity]
+        if self.coordinator.extra_entity:
+            entities.append(self.coordinator.extra_entity)
+        self.async_on_remove(
+            async_track_state_change_event(self.hass, entities, self._on_gate_change)
+        )
+
+    @callback
+    def _on_gate_change(self, _event: Event[EventStateChangedData]) -> None:
+        self.async_write_ha_state()
+
+
+class LeafProblem(LeafEntity, BinarySensorEntity):
+    """On when the diagnosis rates the battery 'auffällig' or 'kritisch'."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "battery_problem")
+
+    @property
+    def is_on(self) -> bool | None:
+        rating = self.coordinator.data.get("health_rating")
+        if rating is None:
+            return None
+        return rating in ("auffaellig", "kritisch")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"befund": self.coordinator.data.get("health_reasons")}
