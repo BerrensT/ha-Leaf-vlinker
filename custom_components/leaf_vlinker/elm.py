@@ -11,7 +11,7 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
-from .leaf import LeafRequest, decode_reply
+from .leaf import LeafRequest, decode_reply, payload_from_lines
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -167,14 +167,21 @@ class ElmBle:
             await self._at(cmd)
         self._header = tx
 
-    async def request(self, req: LeafRequest) -> dict[str, Any]:
-        """Send one Leaf diagnostic request and decode the reply."""
-        await self._set_target(req.tx, req.rx)
-        lines = await self.command(req.request, timeout=6.0)
+    async def _lines(self, tx: str, rx: str, request: str, key: str) -> list[str]:
+        await self._set_target(tx, rx)
+        lines = await self.command(request, timeout=6.0)
         joined = " ".join(lines).upper()
         if "NO DATA" in joined:
-            raise ElmNoData(f"{req.key}: NO DATA")
+            raise ElmNoData(f"{key}: NO DATA")
         for err in ERRORS:
             if err in joined:
-                raise ElmError(f"{req.key}: {err}")
-        return decode_reply(req, lines)
+                raise ElmError(f"{key}: {err}")
+        return lines
+
+    async def request(self, req: LeafRequest) -> dict[str, Any]:
+        """Send one Leaf diagnostic request and decode the reply."""
+        return decode_reply(req, await self._lines(req.tx, req.rx, req.request, req.key))
+
+    async def raw(self, tx: str, rx: str, request: str) -> bytes:
+        """Send a read-only request and return the reassembled reply payload (incl. SID)."""
+        return payload_from_lines(await self._lines(tx, rx, request, f"{tx}:{request}"), rx)

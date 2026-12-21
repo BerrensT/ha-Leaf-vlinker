@@ -15,7 +15,7 @@ from .entity import LeafEntity
 async def async_setup_entry(
     hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    async_add_entities([LeafPollButton(entry.runtime_data)])
+    async_add_entities([LeafPollButton(entry.runtime_data), LeafScanButton(entry.runtime_data)])
 
 
 class LeafPollButton(LeafEntity, ButtonEntity):
@@ -28,4 +28,19 @@ class LeafPollButton(LeafEntity, ButtonEntity):
         if not await self.coordinator.async_request_poll():
             raise HomeAssistantError(
                 "Der Leaf schläft – es wird nichts abgefragt, damit er nicht geweckt wird."
+            )
+
+
+class LeafScanButton(LeafEntity, ButtonEntity):
+    """Full read-out incl. fault codes of all control units (never wakes the car)."""
+
+    _attr_icon = "mdi:car-wrench"
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "full_scan")
+
+    async def async_press(self) -> None:
+        if not await self.coordinator.async_request_scan():
+            raise HomeAssistantError(
+                "Der Leaf schläft – es wird nichts ausgelesen, damit er nicht geweckt wird."
             )

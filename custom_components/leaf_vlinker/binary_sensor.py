@@ -17,7 +17,10 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     c = entry.runtime_data
-    async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c), LeafHot(c), LeafFlag(c, "trip_active", "mdi:car-arrow-right"), LeafFlag(c, "charge_active", "mdi:ev-station")])
+    async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c), LeafHot(c), LeafFlag(c, "trip_active", "mdi:car-arrow-right"), LeafFlag(c, "charge_active", "mdi:ev-station"),
+                        LeafFlag(c, "ac_on", "mdi:air-conditioner"), LeafFlag(c, "rear_heater", "mdi:car-defrost-rear"),
+                        LeafFlag(c, "eco_mode", "mdi:leaf"), LeafFlag(c, "e_pedal", "mdi:car-brake-low-pressure"),
+                        LeafDtc(c)])
 
 
 class LeafConnected(LeafEntity, BinarySensorEntity):
@@ -103,3 +106,21 @@ class LeafFlag(LeafEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return bool(self.coordinator.data.get(self._key))
+
+
+class LeafDtc(LeafEntity, BinarySensorEntity):
+    """On when the last full read-out found stored fault codes in any control unit."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "dtc_present")
+
+    @property
+    def is_on(self) -> bool | None:
+        n = self.coordinator.data.get("dtc_count")
+        return None if n is None else n > 0
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"fehlercodes": [f"{c['steuergeraet']}: {c['code']}" for c in self.coordinator.data.get("dtc_codes") or []]}

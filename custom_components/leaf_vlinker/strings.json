@@ -241,6 +241,47 @@
       },
       "suspicious_cells_count": {
         "name": "Suspicious cells (long-term)"
+      },
+      "gear": {
+        "name": "Gear",
+        "state": {
+          "parken": "P",
+          "rueckwaerts": "R",
+          "neutral": "N",
+          "fahren": "D",
+          "eco": "B/Eco",
+          "unbekannt": "Unknown"
+        }
+      },
+      "speed": {
+        "name": "Speed"
+      },
+      "motor_power": {
+        "name": "Motor power"
+      },
+      "motor_rpm": {
+        "name": "Motor speed"
+      },
+      "aux_power": {
+        "name": "Auxiliary power"
+      },
+      "ac_power": {
+        "name": "Climate power"
+      },
+      "est_ac_power": {
+        "name": "A/C compressor estimated"
+      },
+      "est_ptc_power": {
+        "name": "PTC heater estimated"
+      },
+      "aux_12v_voltage": {
+        "name": "12 V voltage (car)"
+      },
+      "dtc_count": {
+        "name": "Fault codes"
+      },
+      "vin": {
+        "name": "VIN"
       }
     },
     "binary_sensor": {
@@ -261,11 +302,29 @@
       },
       "charge_active": {
         "name": "Charging active"
+      },
+      "ac_on": {
+        "name": "Climate on"
+      },
+      "rear_heater": {
+        "name": "Rear window heater"
+      },
+      "eco_mode": {
+        "name": "Eco mode"
+      },
+      "e_pedal": {
+        "name": "e-Pedal"
+      },
+      "dtc_present": {
+        "name": "Fault code stored"
       }
     },
     "button": {
       "poll_now": {
         "name": "Poll now"
+      },
+      "full_scan": {
+        "name": "Full read-out"
       }
     }
   }

@@ -241,6 +241,47 @@
       },
       "suspicious_cells_count": {
         "name": "Auffällige Zellen (Langzeit)"
+      },
+      "gear": {
+        "name": "Fahrstufe",
+        "state": {
+          "parken": "P",
+          "rueckwaerts": "R",
+          "neutral": "N",
+          "fahren": "D",
+          "eco": "B/Eco",
+          "unbekannt": "Unbekannt"
+        }
+      },
+      "speed": {
+        "name": "Geschwindigkeit"
+      },
+      "motor_power": {
+        "name": "Motorleistung"
+      },
+      "motor_rpm": {
+        "name": "Motordrehzahl"
+      },
+      "aux_power": {
+        "name": "Nebenverbraucher Leistung"
+      },
+      "ac_power": {
+        "name": "Klimaanlage Leistung"
+      },
+      "est_ac_power": {
+        "name": "Klimakompressor geschätzt"
+      },
+      "est_ptc_power": {
+        "name": "Heizung PTC geschätzt"
+      },
+      "aux_12v_voltage": {
+        "name": "12V-Spannung (Auto)"
+      },
+      "dtc_count": {
+        "name": "Fehlercodes"
+      },
+      "vin": {
+        "name": "Fahrgestellnummer"
       }
     },
     "binary_sensor": {
@@ -261,11 +302,29 @@
       },
       "charge_active": {
         "name": "Ladung läuft"
+      },
+      "ac_on": {
+        "name": "Klimaanlage an"
+      },
+      "rear_heater": {
+        "name": "Heckscheibenheizung"
+      },
+      "eco_mode": {
+        "name": "Eco-Modus"
+      },
+      "e_pedal": {
+        "name": "e-Pedal"
+      },
+      "dtc_present": {
+        "name": "Fehlercode gespeichert"
       }
     },
     "button": {
       "poll_now": {
         "name": "Jetzt abfragen"
+      },
+      "full_scan": {
+        "name": "Komplett auslesen"
       }
     }
   }

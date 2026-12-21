@@ -91,3 +91,42 @@ def test_isotp_sequence_error():
 def test_shunts():
     data = bytes([0xF7] + [0xFF] * 22 + [0xFE])
     assert leaf.decode_reply(leaf.REQ_SHUNTS, frames_for(b"\x61\x06" + data))["shunts_active"] == [1, 96]
+
+
+
+def test_dtc_code_notation() -> None:
+    assert leaf.dtc_code(0x31, 0x02) == "P3102"
+    assert leaf.dtc_code(0xC1, 0x00) == "U0100"
+    assert leaf.dtc_code(0xD0, 0x00) == "U1000"
+    assert leaf.dtc_code(0x0A, 0xA1) == "P0AA1"
+    assert leaf.dtc_code(0x92, 0x34) == "B1234"
+    assert leaf.dtc_code(0x41, 0x23) == "C0123"
+
+
+def test_decode_dtc_uds_and_kwp() -> None:
+    codes = leaf.decode_dtc_uds(bytes.fromhex("FF" "0AA10009" "D0000028" "00000000"))
+    assert [c["code"] for c in codes] == ["P0AA1-00", "U1000-00"]
+    assert codes[0]["aktiv"] and codes[0]["bestaetigt"] and codes[0]["text"] == "HV-Schütz Plus klebt"
+    assert not codes[1]["aktiv"] and codes[1]["bestaetigt"]
+    kwp = leaf.decode_dtc_kwp(bytes.fromhex("02" "310260" "D00020"))
+    assert [c["code"] for c in kwp] == ["P3102", "U1000"]
+    assert kwp[0]["aktiv"] and not kwp[1]["aktiv"]
+    assert leaf.decode_dtc_uds(bytes.fromhex("FF")) == []
+
+
+def test_response_pending_is_skipped() -> None:
+    lines = ["79A037F1978", "79A065902FF310209"]
+    assert leaf.payload_from_lines(lines, "79A") == bytes.fromhex("5902FF310209")
+
+
+def test_vcm_extra_decoders() -> None:
+    def run(req, data):
+        return leaf.decode_reply(req, frames_for(req.response_prefix + data, req.rx))
+
+    assert run(leaf.REQ_GEAR, b"\x04") == {"gear": "fahren"}
+    assert run(leaf.REQ_SPEED, (523).to_bytes(2, "big")) == {"speed": 52.3}
+    assert run(leaf.REQ_MOTOR_POWER, (-250).to_bytes(2, "big", signed=True)) == {"motor_power": -10000}
+    assert run(leaf.REQ_12V_VOLT, bytes([180])) == {"aux_12v_voltage": 14.4}
+    assert run(leaf.REQ_EST_PTC, bytes([10])) == {"est_ptc_power": 2500}
+    assert run(leaf.REQ_EPEDAL, b"\x04") == {"e_pedal": True}
+    assert run(leaf.REQ_VIN, b"SJNFAAZE1U0012345\x1b\x1b") == {"vin": "SJNFAAZE1U0012345"}

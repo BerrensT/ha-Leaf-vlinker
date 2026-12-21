@@ -249,6 +249,163 @@ REQ_AMBIENT = LeafRequest("ambient_temp", VCM_TX, VCM_RX, "22115D", decode_ambie
 REQ_CHARGE_MODE = LeafRequest("charge_mode", VCM_TX, VCM_RX, "22114E", decode_charge_mode)
 
 
+# ------------------------------------------------------- more VCM live values
+def _byte(key: str, factor: float = 1.0, signed: bool = False, length: int = 1,
+          ndigits: int | None = None) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        if len(p) < length:
+            raise DecodeError(f"{key}: short reply")
+        raw = _s(p, 0, length) if signed else _u(p, 0, length)
+        val = raw * factor
+        if ndigits is not None:
+            val = round(val, ndigits)
+        elif factor == int(factor):
+            val = int(val)
+        return {key: val}
+
+    return dec
+
+
+def _flag(key: str, test: Callable[[int], bool]) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        if len(p) < 1:
+            raise DecodeError(f"{key}: short reply")
+        return {key: test(p[0])}
+
+    return dec
+
+
+GEARS = {1: "parken", 2: "rueckwaerts", 3: "neutral", 4: "fahren", 5: "eco", 7: "eco"}
+
+
+def decode_gear(p: bytes) -> dict[str, Any]:
+    if len(p) < 1:
+        raise DecodeError("gear: short reply")
+    return {"gear": GEARS.get(p[0], "unbekannt")}
+
+
+def decode_vin(p: bytes) -> dict[str, Any]:
+    """VCM 21 81: 17 ASCII characters (ESC is used as filler)."""
+    text = bytes(b if 0x20 <= b < 0x7F else 0x20 for b in p[:17]).decode("ascii").strip()
+    if len(text) < 11:
+        raise DecodeError(f"VIN: implausible {text!r}")
+    return {"vin": text}
+
+
+REQ_GEAR = LeafRequest("gear", VCM_TX, VCM_RX, "221156", decode_gear)
+REQ_SPEED = LeafRequest("speed", VCM_TX, VCM_RX, "22121A", _byte("speed", 0.1, True, 2, 1))
+REQ_MOTOR_POWER = LeafRequest("motor_power", VCM_TX, VCM_RX, "221146", _byte("motor_power", 40, True, 2))
+REQ_RPM = LeafRequest("motor_rpm", VCM_TX, VCM_RX, "221255", _byte("motor_rpm", 1, True, 2))
+REQ_AUX_POWER = LeafRequest("aux_power", VCM_TX, VCM_RX, "221152", _byte("aux_power", 100))
+REQ_AC_POWER = LeafRequest("ac_power", VCM_TX, VCM_RX, "221151", _byte("ac_power", 250))
+REQ_EST_AC = LeafRequest("est_ac_power", VCM_TX, VCM_RX, "221261", _byte("est_ac_power", 50))
+REQ_EST_PTC = LeafRequest("est_ptc_power", VCM_TX, VCM_RX, "221262", _byte("est_ptc_power", 250))
+REQ_12V_VOLT = LeafRequest("aux_12v_voltage", VCM_TX, VCM_RX, "221103", _byte("aux_12v_voltage", 0.08, ndigits=2))
+REQ_AC_ON = LeafRequest("ac_on", VCM_TX, VCM_RX, "221106", _flag("ac_on", lambda b: b == 0x01))
+REQ_REAR_HEATER = LeafRequest("rear_heater", VCM_TX, VCM_RX, "22110F", _flag("rear_heater", lambda b: b == 0xA2))
+REQ_ECO = LeafRequest("eco_mode", VCM_TX, VCM_RX, "221318", _flag("eco_mode", lambda b: b in (0x10, 0x11)))
+REQ_EPEDAL = LeafRequest("e_pedal", VCM_TX, VCM_RX, "22131A", _flag("e_pedal", lambda b: b == 0x04))
+REQ_VIN = LeafRequest("vin", VCM_TX, VCM_RX, "2181", decode_vin)
+
+REQ_LIVE = (REQ_GEAR, REQ_SPEED, REQ_MOTOR_POWER, REQ_RPM, REQ_AUX_POWER, REQ_AC_POWER)
+REQ_MODES = (REQ_EST_AC, REQ_EST_PTC, REQ_12V_VOLT, REQ_AC_ON, REQ_REAR_HEATER, REQ_ECO, REQ_EPEDAL)
+
+
+# ------------------------------------------------------------ fault codes
+# Diagnostic address pairs of the Leaf's control units (Dala's leaf_can_bus_messages).
+# Not every unit exists on every model year; units that do not answer are skipped.
+ECUS: tuple[tuple[str, str, str, str], ...] = (
+    ("vcm", "Fahrzeugsteuerung (VCM)", "797", "79A"),
+    ("lbc", "Akku-Steuergerät (LBC)", "79B", "7BB"),
+    ("inverter", "Inverter/Motorsteuerung", "784", "78C"),
+    ("charger", "Ladegerät (OBC)", "792", "793"),
+    ("bcm", "Bordnetz (BCM)", "745", "765"),
+    ("meter", "Kombiinstrument", "743", "763"),
+    ("hvac", "Klimaanlage", "744", "764"),
+    ("abs", "ABS/ESP", "740", "760"),
+    ("brake", "Bremse (ECB)", "70E", "70F"),
+    ("eps", "Servolenkung", "742", "762"),
+    ("airbag", "Airbag", "752", "772"),
+    ("ipdm", "Sicherungskasten (IPDM)", "74D", "76D"),
+    ("tcu", "Telematik (TCU)", "746", "783"),
+    ("av", "Navi/Multi-AV", "747", "767"),
+    ("vsp", "Fußgänger-Warnton (VSP)", "73F", "761"),
+    ("shift", "Wählhebel (nur ZE0)", "79D", "7BD"),
+)
+
+# Read-only requests. Clearing (14 / 04) or session changes (10 / 27) are never sent.
+DTC_UDS = "1902FF"  # ReadDTCInformation, reportDTCByStatusMask, all
+DTC_KWP = "1802FF00"  # KWP2000 readDTCByStatus, all groups (older Nissan units)
+
+# Plain SAE meanings (no guesswork for manufacturer specific codes).
+DTC_TEXT = {
+    "U1000": "CAN-Kommunikation gestört",
+    "U1010": "CAN-Steuergerät intern",
+    "P0A1F": "Akku-Steuergerät (LBC) Fehler",
+    "P0AA1": "HV-Schütz Plus klebt",
+    "P0AA4": "HV-Schütz Minus klebt",
+    "P0AA6": "HV-Isolationsfehler",
+    "P3102": "Akku/LBC passt nicht zur VCM (Pairing)",
+}
+
+
+def dtc_code(hi: int, lo: int) -> str:
+    """Two DTC bytes -> SAE notation (P/C/B/U + 4 digits)."""
+    return f"{'PCBU'[hi >> 6]}{(hi >> 4) & 0x3}{hi & 0xF:X}{lo >> 4:X}{lo & 0xF:X}"
+
+
+def _dtc_entry(code: str, status: int, ftb: int | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"code": code if ftb is None else f"{code}-{ftb:02X}", "status": f"{status:02X}"}
+    if code in DTC_TEXT:
+        entry["text"] = DTC_TEXT[code]
+    return entry
+
+
+def decode_dtc_uds(p: bytes) -> list[dict[str, Any]]:
+    """Payload after ``59 02``: availability mask, then 4 bytes per DTC (3 code + status)."""
+    out: list[dict[str, Any]] = []
+    for i in range(1, len(p) - 3, 4):
+        hi, lo, ftb, status = p[i], p[i + 1], p[i + 2], p[i + 3]
+        if (hi, lo, ftb) == (0, 0, 0) or status == 0:
+            continue
+        entry = _dtc_entry(dtc_code(hi, lo), status, ftb)
+        entry["aktiv"] = bool(status & 0x01)  # testFailed
+        entry["bestaetigt"] = bool(status & 0x08)  # confirmedDTC (stored)
+        entry["vorlaeufig"] = bool(status & 0x04)  # pendingDTC
+        out.append(entry)
+    return out
+
+
+def decode_dtc_kwp(p: bytes) -> list[dict[str, Any]]:
+    """Payload after ``58``: count, then 3 bytes per DTC (2 code + status)."""
+    out: list[dict[str, Any]] = []
+    for i in range(1, len(p) - 2, 3):
+        hi, lo, status = p[i], p[i + 1], p[i + 2]
+        if (hi, lo) == (0, 0):
+            continue
+        entry = _dtc_entry(dtc_code(hi, lo), status)
+        # ISO 14230 status: bit 6/5 = storage state (11 = present now)
+        entry["aktiv"] = (status & 0x60) == 0x60
+        out.append(entry)
+    return out
+
+
+def payload_from_lines(lines: list[str], rx: str) -> bytes:
+    """Reassembled payload for ``rx``, skipping 'response pending' (7F xx 78) frames."""
+    frames = [
+        f for f in parse_elm_lines(lines, rx)
+        if not (len(f) >= 4 and f[0] == 0x03 and f[1] == 0x7F and f[3] == 0x78)
+    ]
+    return reassemble_isotp(frames)
+
+
+def ascii_or_hex(p: bytes) -> str:
+    text = p.rstrip(b"\x00\xff ")
+    if text and all(0x20 <= b < 0x7F for b in text):
+        return text.decode("ascii").strip()
+    return p.hex().upper()
+
+
 # --------------------------------------------------------------- ISO-TP / ELM
 def parse_elm_lines(lines: list[str], rx: str) -> list[bytes]:
     """Turn ELM327 output (ATH1 ATS0, CAN 11 bit) into raw CAN frames from ``rx``."""
@@ -299,7 +456,7 @@ def reassemble_isotp(frames: list[bytes]) -> bytes:
 
 def decode_reply(req: LeafRequest, lines: list[str]) -> dict[str, Any]:
     """Parse ELM lines for ``req`` and run its decoder."""
-    payload = reassemble_isotp(parse_elm_lines(lines, req.rx))
+    payload = payload_from_lines(lines, req.rx)
     prefix = req.response_prefix
     if payload[:1] == b"\x7f":
         raise DecodeError(f"{req.key}: negative response {payload.hex()}")

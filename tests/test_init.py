@@ -61,7 +61,22 @@ class FakeElm:
             cells = [3900 + (i % 5) for i in range(96)]
             data = b"".join(c.to_bytes(2, "big") for c in cells) + bytes(4)
             return leaf.decode_reply(req, frames_for(b"\x61\x02" + data))
+        if req is leaf.REQ_VIN:
+            return {"vin": "SJNFAAZE1U0012345"}
         raise ElmNoData(req.key)
+
+    async def raw(self, tx, rx, request):
+        self.requests.append(f"{tx}:{request}")
+        if tx == "797" and request == leaf.DTC_UDS:
+            return bytes.fromhex("5902FF") + bytes.fromhex("31020009")
+        if tx == "797" and request == "22F187":
+            return bytes.fromhex("62F187") + b"291A0-5SA0A"
+        if tx == "79B" and request == leaf.DTC_UDS:
+            return bytes.fromhex("7F1911")
+        if tx == "79B" and request == leaf.DTC_KWP:
+            return bytes.fromhex("5800")
+        assert request[:2] in ("19", "18", "22")  # read-only services only
+        raise ElmNoData(request)
 
 
 @pytest.fixture
@@ -200,3 +215,49 @@ async def test_trip_event_on_sleep(hass: HomeAssistant, fake_elm) -> None:
     assert events and events[0]["km"] >= 5
     assert float(_st(hass, "sensor.leaf_akku_letzte_fahrt_strecke")) >= 5
     assert _st(hass, "binary_sensor.leaf_akku_fahrt_lauft") == "off"
+
+
+async def test_full_scan_reads_fault_codes(hass: HomeAssistant, fake_elm) -> None:
+    events = []
+    hass.bus.async_listen("leaf_vlinker_fehlercodes", lambda e: events.append(e.data))
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    hass.states.async_set(V, "14.3")
+    for _ in range(5):
+        await hass.async_block_till_done()
+    elm = fake_elm.instances[0]
+    sent = [r for r in elm.requests if ":" in r]
+    assert all(r.split(":")[1][:2] in ("19", "18", "22") for r in sent)  # never clears anything
+    assert "79B:1802FF00" in sent  # KWP fallback after the UDS refusal
+    assert _st(hass, "sensor.leaf_akku_fehlercodes") == "1"
+    attrs = hass.states.get("sensor.leaf_akku_fehlercodes").attributes
+    assert attrs["fehlercodes"][0]["code"] == "P3102-00"
+    assert attrs["fehlercodes"][0]["aktiv"] is True
+    assert attrs["steuergeraete"]["Akku-Steuergerät (LBC)"] == []
+    assert attrs["steuergeraete"]["Airbag"] == "keine Antwort"
+    assert attrs["kennungen"]["Fahrzeugsteuerung (VCM)"]["F187"] == "291A0-5SA0A"
+    assert _st(hass, "binary_sensor.leaf_akku_fehlercode_gespeichert") == "on"
+    assert _st(hass, "sensor.leaf_akku_fahrgestellnummer") == "SJNFAAZE1U0012345"
+    assert events and events[0]["neu"][0]["code"] == "P3102-00"
+    # a second cycle within 6 h does not scan again
+    n = len(sent)
+    await hass.services.async_call("button", "press", {"entity_id": "button.leaf_akku_jetzt_abfragen"}, blocking=True)
+    import asyncio
+    await asyncio.sleep(1.5)
+    await hass.async_block_till_done()
+    assert len([r for r in elm.requests if ":" in r]) == n
+    # the scan button forces one
+    await hass.services.async_call("button", "press", {"entity_id": "button.leaf_akku_komplett_auslesen"}, blocking=True)
+    await asyncio.sleep(1.5)
+    await hass.async_block_till_done()
+    assert len([r for r in elm.requests if ":" in r]) > n
+    assert len(events) == 1  # no new codes -> no second event
+
+
+async def test_scan_button_never_wakes(hass: HomeAssistant, fake_elm) -> None:
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call("button", "press", {"entity_id": "button.leaf_akku_komplett_auslesen"}, blocking=True)
+    await hass.async_block_till_done()
+    assert fake_elm.instances == []

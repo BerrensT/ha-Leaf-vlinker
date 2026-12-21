@@ -47,6 +47,24 @@ Hinweis: „Gids“ sendet der Leaf nur als Rundsendung auf dem EV-CAN, der übe
 OBD-Buchse mit einem normalen ELM327 nicht erreichbar ist. Ersatz: Energie
 verfügbar (kWh, geschätzt aus Ah × SOC × Nennspannung).
 
+## Komplett-Auslesung und Fehlercodes (ab 0.3.0)
+
+Beim ersten Verbinden und danach höchstens alle 6 Stunden (oder per Knopf
+„Komplett auslesen“, nur wenn der Leaf ohnehin wach ist) fragt die Integration
+alle bekannten Steuergeräte ab: VCM, Akku (LBC), Inverter, Ladegerät, BCM,
+Kombiinstrument, Klima, ABS, Bremse, Lenkung, Airbag, IPDM, TCU, Navi, VSP.
+
+- Fehlerspeicher **nur lesen** (UDS 19 02, Rückfall KWP2000 18 02). Es wird nie
+  etwas gelöscht und keine Diagnosesitzung geöffnet.
+- Kennungen (Teilenummer/Software, falls das Steuergerät sie herausgibt) und
+  Fahrgestellnummer.
+- Sensor „Fehlercodes“ (Anzahl, Liste je Steuergerät), Binärsensor „Fehlercode
+  gespeichert“, Event `leaf_vlinker_fehlercodes` bei neuen Codes.
+
+Zusätzliche Live-Werte aus der VCM: Fahrstufe, Geschwindigkeit, Motorleistung,
+Drehzahl, Nebenverbraucher, Klimaleistung, PTC-Heizung/Kompressor geschätzt,
+12-V-Spannung, Klima an, Heckscheibenheizung, Eco, e-Pedal.
+
 ## Installation
 
 1. Ordner `custom_components/leaf_vlinker` nach `/config/custom_components/` kopieren

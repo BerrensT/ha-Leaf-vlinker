@@ -109,6 +109,21 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _d("soh_forecast_70", device_class=SensorDeviceClass.DATE, icon="mdi:calendar-clock"),
     _d("plug_state", device_class=SensorDeviceClass.ENUM, options=["nicht_gesteckt", "teilweise", "gesteckt", "unbekannt"], icon="mdi:power-plug"),
     _d("charge_mode", device_class=SensorDeviceClass.ENUM, options=["keine", "ac_l1", "ac_l2", "dc_schnell", "unbekannt"], icon="mdi:ev-station"),
+    # ---- driving / climate (VCM)
+    _d("gear", device_class=SensorDeviceClass.ENUM, options=["parken", "rueckwaerts", "neutral", "fahren", "eco", "unbekannt"], icon="mdi:car-shift-pattern"),
+    _d("speed", native_unit_of_measurement="km/h", device_class=SensorDeviceClass.SPEED, state_class=M, suggested_display_precision=0),
+    _d("motor_power", native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER, state_class=M, icon="mdi:engine-outline"),
+    _d("motor_rpm", native_unit_of_measurement="U/min", state_class=M, icon="mdi:rotate-right", entity_category=DIAG),
+    _d("aux_power", native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER, state_class=M),
+    _d("ac_power", native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER, state_class=M, icon="mdi:air-conditioner"),
+    _d("est_ac_power", native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER, state_class=M, entity_category=DIAG),
+    _d("est_ptc_power", native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER, state_class=M, entity_category=DIAG),
+    _d("aux_12v_voltage", native_unit_of_measurement=UnitOfElectricPotential.VOLT, device_class=SensorDeviceClass.VOLTAGE, state_class=M, suggested_display_precision=2, entity_category=DIAG),
+    # ---- full read-out
+    _d("dtc_count", state_class=M, icon="mdi:car-wrench",
+       attrs=lambda d: {"fehlercodes": d.get("dtc_codes"), "steuergeraete": d.get("dtc_units"),
+                        "ausgelesen": d.get("dtc_scan_time"), "kennungen": d.get("ecu_ident")}),
+    _d("vin", icon="mdi:card-account-details-outline", entity_category=DIAG),
 )
 
 

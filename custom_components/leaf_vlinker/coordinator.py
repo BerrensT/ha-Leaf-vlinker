@@ -49,6 +49,8 @@ _LOGGER = logging.getLogger(__name__)
 
 TRUTHY = {STATE_ON, "true", "charging", "laden"}
 RETRY_DELAY = 120  # s before a new attempt after an error while the car stays awake
+SCAN_EVERY = 6 * 3600  # s between automatic full read-outs (fault codes of all units)
+ID_REQUESTS = ("22F187", "22F18C", "22F195")  # spare part no., serial no., software version
 
 
 class _GateClosed(Exception):
@@ -81,6 +83,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tracker = tracker.Tracker()
         self.cell_stats: dict[str, Any] | None = None
         self._cell_stats_at: datetime | None = None
+        self.scan: dict[str, Any] | None = None
+        self._scan_requested = False
 
     # ---------------------------------------------------------------- options
     def _opt(self, key: str, default: Any) -> Any:
@@ -131,10 +135,12 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.r_estimates = stored.get("r_estimates", [])
         self.tracker = tracker.Tracker(stored.get("tracker"))
         self.cell_stats = stored.get("cell_stats")
+        self.scan = stored.get("scan")
         last = stored.get("last", {})
         if last:
             self.data = dict(last)
         self._merge(self._tracking_values())
+        self._merge(self._scan_values())
         entities = [self.voltage_entity] + ([self.extra_entity] if self.extra_entity else [])
         self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
         self._evaluate()
@@ -210,6 +216,24 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
         _LOGGER.info("Leaf schläft laut %s – keine Abfrage, um ihn nicht zu wecken", self.voltage_entity)
         return False
+
+    async def async_request_scan(self) -> bool:
+        """Button: full read-out (fault codes of all units) – only while the car is awake."""
+        if not (self._task is not None and not self._task.done()) and not (
+            self.gate_open(keep=True) and not self._locked
+        ):
+            return False
+        self._scan_requested = True
+        return await self.async_request_poll()
+
+    def _scan_due(self) -> bool:
+        if self._scan_requested or not self.scan:
+            return True
+        try:
+            last = datetime.fromisoformat(self.scan["zeit"])
+        except (KeyError, TypeError, ValueError):
+            return True
+        return (dt_util.now() - last).total_seconds() >= SCAN_EVERY
 
     # ---------------------------------------------------------------- session
     def _set_status(self, status: str) -> None:
@@ -304,6 +328,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         values.update(battery)
         values.update(await self._safe(elm, leaf.REQ_12V))
         values.update(await self._safe(elm, leaf.REQ_ODO))
+        for req in leaf.REQ_LIVE:
+            values.update(await self._safe(elm, req))
         if charging:
             values.update(await self._safe(elm, leaf.REQ_OBC))
         else:
@@ -316,12 +342,15 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 values.update({"shunts_active": [], "shunts_count": 0})
             values.update(await self._safe(elm, leaf.REQ_AMBIENT))
+            for req in leaf.REQ_MODES:
+                values.update(await self._safe(elm, req))
             for req in leaf.REQ_TYRES:
                 values.update(await self._safe(elm, req))
         if cycle % RARE_EVERY == 0:
             values.update(await self._safe(elm, leaf.REQ_SOH))
             values.update(await self._safe(elm, leaf.REQ_QC))
             values.update(await self._safe(elm, leaf.REQ_L1L2))
+            values.update(await self._safe(elm, leaf.REQ_VIN))
 
         if battery:
             ah = battery["capacity_ah"]
@@ -337,6 +366,104 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_health()
             self._handle_events(self.tracker.update(self.data, dt_util.now()))
         self.async_set_updated_data(self.data)
+        if self._scan_due():
+            await self._full_scan(elm)
+
+    # ------------------------------------------------------------- full scan
+    async def _raw(self, elm: ElmBle, tx: str, rx: str, request: str) -> bytes | None:
+        """One read-only request; None if the unit stays silent or the reply is unusable."""
+        if not self.gate_open(keep=True):
+            raise _GateClosed
+        try:
+            return await elm.raw(tx, rx, request)
+        except ElmNoData:
+            return None
+        except (leaf.DecodeError, ElmError) as err:
+            _LOGGER.debug("%s %s: %s", tx, request, err)
+            return b""
+
+    async def _read_dtcs(self, elm: ElmBle, tx: str, rx: str) -> dict[str, Any]:
+        result: dict[str, Any] = {"antwort": False}
+        for proto, request in (("UDS", leaf.DTC_UDS), ("KWP2000", leaf.DTC_KWP)):
+            p = await self._raw(elm, tx, rx, request)
+            if p is None:
+                continue
+            result["antwort"] = True
+            if proto == "UDS" and p[:2] == b"\x59\x02":
+                result.update(protokoll=proto, fehler=leaf.decode_dtc_uds(p[2:]))
+                return result
+            if proto == "KWP2000" and p[:1] == b"\x58":
+                result.update(protokoll=proto, fehler=leaf.decode_dtc_kwp(p[1:]))
+                return result
+            if p[:1] == b"\x7f":
+                result[f"abgelehnt_{proto.lower()}"] = p.hex().upper()
+            elif p:
+                result[f"antwort_{proto.lower()}"] = p.hex().upper()
+        return result
+
+    async def _full_scan(self, elm: ElmBle) -> None:
+        """Read everything that can be read without changing anything in the car.
+
+        Fault codes of all control units (read-only services 19 / 18 only, nothing is
+        ever cleared), identification strings and the VIN. Runs at most every 6 h or
+        when the button is pressed, and only inside a session (car awake anyway).
+        """
+        self._scan_requested = False
+        _LOGGER.info("Leaf: Komplett-Auslesung (Fehlercodes aller Steuergeräte) startet")
+        units: dict[str, Any] = {}
+        for key, name, tx, rx in leaf.ECUS:
+            unit = {"name": name, "adresse": f"{tx}/{rx}", **await self._read_dtcs(elm, tx, rx)}
+            if unit["antwort"]:
+                ident: dict[str, str] = {}
+                for did in ID_REQUESTS:
+                    p = await self._raw(elm, tx, rx, did)
+                    if p and p[:3] == bytes.fromhex("62" + did[2:]):
+                        ident[did[2:]] = leaf.ascii_or_hex(p[3:])
+                if ident:
+                    unit["kennung"] = ident
+            units[key] = unit
+        vin = await self._safe(elm, leaf.REQ_VIN)
+        codes = [
+            {"steuergeraet": u["name"], **f} for u in units.values() for f in u.get("fehler", [])
+        ]
+        old = {(c["steuergeraet"], c["code"]) for c in (self.scan or {}).get("codes", [])}
+        new = [c for c in codes if (c["steuergeraet"], c["code"]) not in old]
+        self.scan = {
+            "zeit": dt_util.now().isoformat(timespec="seconds"),
+            "codes": codes,
+            "steuergeraete": units,
+            "antworten": sum(1 for u in units.values() if u["antwort"]),
+            "dtc_gelesen": sum(1 for u in units.values() if "fehler" in u),
+        }
+        self._merge({**vin, **self._scan_values()})
+        _LOGGER.info(
+            "Leaf: Komplett-Auslesung fertig – %s Steuergeräte antworten, %s Fehlercodes",
+            self.scan["antworten"], len(codes),
+        )
+        if new:
+            self.hass.bus.async_fire(f"{DOMAIN}_fehlercodes", {"neu": new, "alle": codes})
+        self._save()
+        self.async_set_updated_data(self.data)
+
+    def _scan_values(self) -> dict[str, Any]:
+        scan = self.scan or {}
+        if not scan:
+            return {}
+        return {
+            "dtc_count": len(scan.get("codes", [])) if scan.get("dtc_gelesen") else None,
+            "dtc_codes": scan.get("codes"),
+            "dtc_units": {
+                u["name"]: (
+                    [f["code"] for f in u["fehler"]] if "fehler" in u
+                    else ("antwortet, Fehlerspeicher nicht lesbar" if u["antwort"] else "keine Antwort")
+                )
+                for u in scan.get("steuergeraete", {}).values()
+            },
+            "dtc_scan_time": scan.get("zeit"),
+            "ecu_ident": {
+                u["name"]: u["kennung"] for u in scan.get("steuergeraete", {}).values() if u.get("kennung")
+            },
+        }
 
     # --------------------------------------------------------------- tracking
     def _update_cell_stats(self, cells: list[int | None]) -> None:
@@ -374,7 +501,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_update_listeners()
 
     def _save(self) -> None:
-        keep = {k: v for k, v in self.data.items() if k not in ("power_on", "last_trip", "last_charge")}
+        skip = ("power_on", "last_trip", "last_charge", "dtc_codes", "dtc_units", "ecu_ident")
+        keep = {k: v for k, v in self.data.items() if k not in skip}
         self._store.async_delay_save(
             lambda: {
                 "history": self.history,
@@ -382,6 +510,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "last": keep,
                 "tracker": self.tracker.as_dict(),
                 "cell_stats": self.cell_stats,
+                "scan": self.scan,
             },
             30,
         )
