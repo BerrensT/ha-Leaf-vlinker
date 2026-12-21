@@ -14,6 +14,8 @@ CONF_INTERVAL = "interval"
 CONF_NOMINAL_VOLTAGE = "nominal_voltage"
 CONF_NEW_AH = "new_ah"
 CONF_GATE_CURRENT_ENTITY = "gate_current_entity"
+CONF_WALLBOX_ENERGY_ENTITY = "wallbox_energy_entity"
+CONF_WALLBOX_POWER_ENTITY = "wallbox_power_entity"
 
 DEFAULT_GATE_VOLTAGE_ENTITY = "sensor.leaf_12v_spannung"
 DEFAULT_GATE_VOLTAGE_ON = 13.2
@@ -24,6 +26,10 @@ DEFAULT_GATE_CURRENT_ENTITY = "sensor.leaf_12v_strom"
 AFTERRUN_WINDOW = 300  # s
 AFTERRUN_AWAKE_CURRENT = -0.1  # A; a sleeping Leaf draws < 0.1 A (shunt shows 0.0)
 AFTERRUN_DELAY = 10  # s
+# wallbox (evcc) for charging losses and charger efficiency; only used while the Leaf
+# itself reports AC charging on Type 2 (the wallbox is shared with another car)
+DEFAULT_WALLBOX_ENERGY_ENTITY = "sensor.evcc_wallbox_charged_energy"
+DEFAULT_WALLBOX_POWER_ENTITY = "sensor.evcc_wallbox_charge_power"
 DEFAULT_START_DELAY = 30  # s after the car woke up
 DEFAULT_INTERVAL = 60  # s between battery reads while awake
 DEFAULT_NOMINAL_VOLTAGE = 360.0  # 96s NMC pack, used for kWh estimates

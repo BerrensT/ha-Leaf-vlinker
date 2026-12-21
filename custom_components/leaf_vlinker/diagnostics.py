@@ -23,4 +23,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: LeafCon
         "history_last_30": c.history[-30:],
         "resistance_estimates": c.r_estimates[-30:],
         "full_scan": c.scan,
+        "consumption_samples": c.tracker.samples,
+        "capacity_measurements": c.tracker.capacity,
+        "can_broadcasts": c.broadcasts,
     }

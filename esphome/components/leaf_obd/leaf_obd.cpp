@@ -4,6 +4,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +23,8 @@ static const Request REQUESTS[] = {
     {0x797, 0x79A, "221304", 1},  // power switch
     {0x797, 0x79A, "22114E", 1},  // charge mode
     {0x797, 0x79A, "221234", 1},  // plug state
-    {0x79B, 0x7BB, "2101", 1},    // battery: SOC, Ah, Hx, V, A
+    {0x79B, 0x7BB, "2101", 1},    // battery: SOC, Ah, Hx, V, A, 12 V, isolation
+    {0x79B, 0x7BB, "2103", 1},    // min/max cell voltage
     {0x797, 0x79A, "221183", 1},  // 12 V current
     {0x743, 0x763, "220E01", 1},  // odometer
     {0x797, 0x79A, "221236", 1},  // OBC power
@@ -32,6 +34,11 @@ static const Request REQUESTS[] = {
     {0x797, 0x79A, "221255", 1},  // motor rpm
     {0x797, 0x79A, "221152", 1},  // aux power
     {0x797, 0x79A, "221151", 1},  // climate power
+    {0x797, 0x79A, "221248", 1},  // HV current (VCM)
+    {0x797, 0x79A, "221254", 1},  // motor torque
+    {0x740, 0x760, "221115", 1},  // accelerator pedal (READY only)
+    {0x740, 0x760, "221208", 1},  // steering angle
+    {0x740, 0x760, "221209", 1},  // brake pressure
     // heavy
     {0x79B, 0x7BB, "2102", 5},    // 96 cells
     {0x79B, 0x7BB, "2104", 5},    // temperatures
@@ -44,12 +51,35 @@ static const Request REQUESTS[] = {
     {0x797, 0x79A, "22110F", 5},
     {0x797, 0x79A, "221318", 5},
     {0x797, 0x79A, "22131A", 5},
+    {0x743, 0x763, "220E25", 5},  // tyre pressures (sensors only send while driving)
+    {0x743, 0x763, "220E26", 5},
+    {0x743, 0x763, "220E27", 5},
+    {0x743, 0x763, "220E28", 5},
+    {0x743, 0x763, "220E2E", 5},  // range on the dash
+    {0x743, 0x763, "220E2D", 5},  // SOC on the dash
+    {0x744, 0x764, "2110", 5},    // climate: cabin, evaporator, compressor
+    {0x784, 0x78C, "221121", 5},  // motor temperature
+    {0x784, 0x78C, "221225", 5},  // inverter torque
+    {0x797, 0x79A, "221128", 5},  // requested torque
+    {0x740, 0x760, "221102", 5},  // wheel speeds
+    {0x740, 0x760, "221103", 5},
+    {0x740, 0x760, "221104", 5},
+    {0x740, 0x760, "221105", 5},
+    {0x745, 0x765, "2109", 5},    // stalk switches (lights, wipers)
     // rare
     {0x79B, 0x7BB, "2161", 60},   // SOH
     {0x797, 0x79A, "221203", 60}, // QC count
     {0x797, 0x79A, "221205", 60}, // AC count
     {0x797, 0x79A, "2181", 60},   // VIN
+    {0x79B, 0x7BB, "2162", 60},   // lifetime counters and histograms
+    {0x79B, 0x7BB, "210C", 60},   // LBC counter
+    {0x79B, 0x7BB, "2183", 60},   // battery part number
+    {0x79B, 0x7BB, "2184", 60},   // battery serial number
 };
+
+// Passive listening: every CAN id outside the diagnostic range that reaches the OBD socket is
+// counted (with its latest payload) and reported every BROADCAST_EVERY cycles. Nothing is sent.
+static constexpr uint8_t BROADCAST_EVERY = 10;
 
 // Diagnostic address pairs (Dala's leaf_can_bus_messages). Fault memory is only read, never cleared.
 static const uint16_t ECUS[][2] = {
@@ -135,6 +165,7 @@ void LeafObd::start_cycle_(uint32_t now) {
   this->queue_pos_ = 0;
   this->scan_cycle_ = this->scan_requested_;
   this->scan_requested_ = false;
+  this->silent_.clear();
   uint32_t c = this->cycle_ - 1;
   for (auto &r : REQUESTS) {
     if (r.every == 1 || (r.every > 1 && c % r.every == 0))
@@ -159,7 +190,26 @@ void LeafObd::start_cycle_(uint32_t now) {
 void LeafObd::next_request_() {
   if (this->queue_pos_ >= this->queue_.size()) {
     this->cycle_running_ = false;
-    this->record_ += "}}";
+    this->record_ += "}";
+    if ((this->cycle_ - 1) % BROADCAST_EVERY == 0 && !this->seen_.empty()) {
+      std::string b = ",\"b\":{";
+      bool first = true;
+      for (auto &s : this->seen_) {
+        if (s.count == 0)
+          continue;
+        b += fmt("%s\"%03X\":[%u,\"", first ? "" : ",", s.id, (unsigned) s.count);
+        hex_append(b, s.data, s.len);
+        b += "\"]";
+        s.count = 0;
+        first = false;
+      }
+      b += "}";
+      if (!first && this->record_.size() + b.size() < 3900) {
+        this->record_ += b;
+        this->record_has_values_ = true;
+      }
+    }
+    this->record_ += "}";
     if (this->record_has_values_) {
       if (!this->storage_append_(this->record_))
         ESP_LOGW(TAG, "Record could not be stored");
@@ -169,7 +219,12 @@ void LeafObd::next_request_() {
     this->record_.clear();
     return;
   }
-  this->send_request_(*this->queue_[this->queue_pos_++]);
+  const Request *req = this->queue_[this->queue_pos_++];
+  for (uint16_t tx : this->silent_) {
+    if (tx == req->tx)
+      return;  // unit did not answer earlier in this cycle (e.g. ABS with the car not in READY)
+  }
+  this->send_request_(*req);
 }
 
 // ---------------------------------------------------------------- ISO-TP
@@ -189,7 +244,28 @@ void LeafObd::send_request_(const Request &req) {
   this->bus_->send_data(req.tx, false, false, data, sizeof(data));
 }
 
+void LeafObd::note_broadcast_(const canbus::CanFrame &frame) {
+  for (auto &s : this->seen_) {
+    if (s.id == frame.can_id) {
+      s.count++;
+      s.len = std::min<size_t>(frame.payload_length(), sizeof(s.data));
+      memcpy(s.data, frame.data, s.len);
+      return;
+    }
+  }
+  if (this->seen_.size() >= MAX_SEEN)
+    return;
+  Seen s{};
+  s.id = frame.can_id;
+  s.count = 1;
+  s.len = std::min<size_t>(frame.payload_length(), sizeof(s.data));
+  memcpy(s.data, frame.data, s.len);
+  this->seen_.push_back(s);
+}
+
 void LeafObd::on_frame_(const canbus::CanFrame &frame) {
+  if (!frame.use_extended_id && (frame.can_id < 0x700 || frame.can_id > 0x7FF))
+    this->note_broadcast_(frame);
   const Request *req = this->active_;
   if (req == nullptr || frame.can_id != req->rx || this->rx_done_ || this->rx_failed_)
     return;
@@ -232,6 +308,8 @@ void LeafObd::on_frame_(const canbus::CanFrame &frame) {
 void LeafObd::finish_request_(bool ok) {
   const Request *req = this->active_;
   this->active_ = nullptr;
+  if (!ok && req != nullptr && this->rx_buf_.empty() && this->rx_expected_ == 0)
+    this->silent_.push_back(req->tx);
   if (!ok || req == nullptr || this->rx_buf_.empty())
     return;
   // keep each record inside one flash sector: close it and continue in a new one

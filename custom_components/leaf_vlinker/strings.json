@@ -29,7 +29,9 @@
           "start_delay": "Delay after wake (s)",
           "interval": "Poll interval while awake (s)",
           "nominal_voltage": "Nominal pack voltage (V)",
-          "new_ah": "New capacity (Ah, 0 = auto)"
+          "new_ah": "New capacity (Ah, 0 = auto)",
+          "wallbox_energy_entity": "Wallbox: session charged energy (evcc, for charging losses)",
+          "wallbox_power_entity": "Wallbox: charge power (evcc, for efficiency)"
         },
         "data_description": {
           "gate_voltage_on": "With the DC/DC converter running (car on or charging) the 12 V battery sits above ~13.5 V.",
@@ -57,7 +59,9 @@
           "start_delay": "Delay after wake (s)",
           "interval": "Poll interval while awake (s)",
           "nominal_voltage": "Nominal pack voltage (V)",
-          "new_ah": "New capacity (Ah, 0 = auto)"
+          "new_ah": "New capacity (Ah, 0 = auto)",
+          "wallbox_energy_entity": "Wallbox: session charged energy (evcc, for charging losses)",
+          "wallbox_power_entity": "Wallbox: charge power (evcc, for efficiency)"
         },
         "data_description": {
           "gate_voltage_on": "With the DC/DC converter running (car on or charging) the 12 V battery sits above ~13.5 V.",
@@ -282,6 +286,82 @@
       },
       "vin": {
         "name": "VIN"
+      },
+      "soc_dash": {
+        "name": "State of charge (dash)"
+      },
+      "range_gom": {
+        "name": "Range (dash)"
+      },
+      "range_own": {
+        "name": "Range (own forecast)"
+      },
+      "charge_full_at": {
+        "name": "Fully charged at"
+      },
+      "charge_efficiency": {
+        "name": "Charging efficiency"
+      },
+      "charge_loss_last": {
+        "name": "Charging losses last charge"
+      },
+      "capacity_measured_kwh": {
+        "name": "Capacity measured"
+      },
+      "full_cycles": {
+        "name": "Full cycles (estimated)"
+      },
+      "soh_loss_10k": {
+        "name": "SOH loss per 10,000 km"
+      },
+      "full_charges": {
+        "name": "Charges to 100 %"
+      },
+      "turtle_count": {
+        "name": "Turtle mode count"
+      },
+      "cabin_temp": {
+        "name": "Cabin temperature"
+      },
+      "motor_temp": {
+        "name": "Motor temperature"
+      },
+      "motor_torque": {
+        "name": "Motor torque"
+      },
+      "insulation_raw": {
+        "name": "Isolation reading (raw)"
+      },
+      "gids": {
+        "name": "GIDs"
+      },
+      "pedal": {
+        "name": "Accelerator pedal"
+      },
+      "steering_angle": {
+        "name": "Steering angle"
+      },
+      "brake_pressure": {
+        "name": "Brake pressure (raw)"
+      },
+      "lights": {
+        "name": "Lights (switch)",
+        "state": {
+          "abblendlicht": "Low beam",
+          "standlicht": "Position lights",
+          "auto": "Auto",
+          "aus": "Off",
+          "unbekannt": "Unknown"
+        }
+      },
+      "battery_serial": {
+        "name": "Battery serial number"
+      },
+      "lbc_counter": {
+        "name": "BMS counter (21 0C)"
+      },
+      "can_broadcasts": {
+        "name": "CAN broadcasts (ESP)"
       }
     },
     "binary_sensor": {
@@ -317,6 +397,9 @@
       },
       "dtc_present": {
         "name": "Fault code stored"
+      },
+      "insulation_warning": {
+        "name": "Isolation abnormal"
       }
     },
     "button": {

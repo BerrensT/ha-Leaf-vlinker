@@ -340,3 +340,41 @@ async def test_afterrun_never_when_asleep(hass: HomeAssistant, fake_elm) -> None
         hass.states.async_set(A, "unavailable")
         await hass.async_block_till_done()
         assert fake_elm.instances == []
+
+
+async def test_new_values_from_esp_record(hass: HomeAssistant, fake_elm) -> None:
+    """0.5.0: meter, climate, lifetime and passive broadcasts end up in their entities."""
+    import json as _json
+
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    batt = leaf.payload_from_lines(ZE1_2101, "7BB").hex().upper()
+    dash = bytearray(22)
+    dash[14] = 87
+    hvac = bytearray(52)
+    hvac[0:4] = bytes([48, 59, 51, 13])
+    life = bytearray(118)
+    life[6 + 6 * 16 + 14 : 6 + 6 * 16 + 16] = (12).to_bytes(2, "big")
+    r = {
+        "79B:2101": batt, "797:221304": "62130480", "797:22114E": "62114E00", "743:220E01": "620E0100B9B4",
+        "743:220E2E": "620E2E008C", "743:220E2D": "620E2D" + dash.hex().upper(),
+        "744:2110": "6110" + hvac.hex().upper(), "79B:2162": "6162" + life.hex().upper(),
+        "79B:2184": "6184" + b"230UK1192E001482".hex().upper(),
+    }
+    payload = {"s": 1, "t": 1_766_300_000, "c": 1, "k": "zyklus", "r": r,
+               "b": {"5BC": [10, "7D80000000000000"], "1DC": [5, "6E0A5000"]}}
+    hass.bus.async_fire("esphome.leaf_obd_record", {"payload": _json.dumps(payload)})
+    await hass.async_block_till_done()
+    assert _st(hass, "sensor.leaf_akku_reichweite_tacho") == "140"
+    assert _st(hass, "sensor.leaf_akku_ladestand_tacho") == "87"
+    assert hass.states.get("sensor.leaf_akku_ladestand_tacho").attributes["differenz_zum_bms"] == pytest.approx(6.6)
+    assert _st(hass, "sensor.leaf_akku_innenraumtemperatur") == "19"
+    assert _st(hass, "sensor.leaf_akku_ladungen_auf_100") == "12"
+    assert _st(hass, "sensor.leaf_akku_akku_seriennummer") == "230UK1192E001482"
+    assert _st(hass, "sensor.leaf_akku_gids") == str((0x7D << 2) | 2)
+    assert hass.states.get("sensor.leaf_akku_gids").attributes["quelle"] == "CAN 0x5BC"
+    assert _st(hass, "sensor.leaf_akku_can_broadcasts_esp") == "2"
+    assert _st(hass, "sensor.leaf_akku_isolationswert_roh") == "917"
+    assert _st(hass, "binary_sensor.leaf_akku_isolation_auffallig") == "unknown"  # needs 5 days first
+    assert _st(hass, "sensor.leaf_akku_voll_geladen_um") == "unknown"  # old record, not charging
+    assert float(_st(hass, "sensor.leaf_akku_12v_spannung_auto")) == pytest.approx(13.06, abs=0.01)

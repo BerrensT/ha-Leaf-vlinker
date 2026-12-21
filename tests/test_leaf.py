@@ -35,7 +35,10 @@ def test_ze1_battery():
     assert d["hx"] == pytest.approx(96.5, abs=0.05)
     assert d["capacity_ah"] == pytest.approx(111.71, abs=0.01)
     assert d["hv_voltage"] == pytest.approx(381.73)
-    assert d["hv_current"] == pytest.approx(-0.98, abs=0.01)
+    assert d["hv_current"] == pytest.approx(-1.15, abs=0.01)  # current 2 (data bytes 6-9)
+    assert d["hv_current_1"] == pytest.approx(-0.98, abs=0.01)
+    assert d["aux_12v_lbc"] == pytest.approx(13.062)
+    assert d["insulation_raw"] == 917
 
 
 def test_aze0_battery():

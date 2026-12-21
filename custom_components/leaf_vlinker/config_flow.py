@@ -21,7 +21,11 @@ from .const import (
     CONF_NEW_AH,
     CONF_NOMINAL_VOLTAGE,
     CONF_START_DELAY,
+    CONF_WALLBOX_ENERGY_ENTITY,
+    CONF_WALLBOX_POWER_ENTITY,
     DEFAULT_GATE_VOLTAGE_ENTITY,
+    DEFAULT_WALLBOX_ENERGY_ENTITY,
+    DEFAULT_WALLBOX_POWER_ENTITY,
     DEFAULT_GATE_VOLTAGE_OFF,
     DEFAULT_GATE_VOLTAGE_ON,
     DEFAULT_INTERVAL,
@@ -54,6 +58,14 @@ def _gate_schema(values: dict[str, Any]) -> vol.Schema:
             vol.Required(CONF_INTERVAL, default=values.get(CONF_INTERVAL, DEFAULT_INTERVAL)): num(15, 900, 5, "s"),
             vol.Required(CONF_NOMINAL_VOLTAGE, default=values.get(CONF_NOMINAL_VOLTAGE, DEFAULT_NOMINAL_VOLTAGE)): num(300, 420, 1, "V"),
             vol.Required(CONF_NEW_AH, default=values.get(CONF_NEW_AH, 0)): num(0, 250, 1, "Ah"),
+            vol.Optional(
+                CONF_WALLBOX_ENERGY_ENTITY,
+                description={"suggested_value": values.get(CONF_WALLBOX_ENERGY_ENTITY, DEFAULT_WALLBOX_ENERGY_ENTITY)},
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+            vol.Optional(
+                CONF_WALLBOX_POWER_ENTITY,
+                description={"suggested_value": values.get(CONF_WALLBOX_POWER_ENTITY, DEFAULT_WALLBOX_POWER_ENTITY)},
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
         }
     )
 

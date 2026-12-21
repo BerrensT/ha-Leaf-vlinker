@@ -46,6 +46,7 @@ class LeafObd : public Component {
   void on_frame_(const canbus::CanFrame &frame);
   void send_request_(const Request &req);
   void finish_request_(bool ok);
+  void note_broadcast_(const canbus::CanFrame &frame);
 
   // ---- polling
   void start_cycle_(uint32_t now);
@@ -55,6 +56,16 @@ class LeafObd : public Component {
   void storage_init_();
   bool storage_append_(const std::string &payload);
   uint32_t sector_of_(uint32_t off) const { return off / SECTOR; }
+
+  struct Seen {
+    uint16_t id;
+    uint32_t count;
+    uint8_t len;
+    uint8_t data[8];
+  };
+  static constexpr size_t MAX_SEEN = 48;
+  std::vector<Seen> seen_;
+  std::vector<uint16_t> silent_;
 
   static constexpr uint32_t SECTOR = 4096;
   static constexpr uint8_t MAGIC = 0xA5;

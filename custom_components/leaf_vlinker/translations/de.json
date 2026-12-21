@@ -29,7 +29,9 @@
           "start_delay": "Wartezeit nach dem Aufwachen (s)",
           "interval": "Abfrageintervall während der Leaf wach ist (s)",
           "nominal_voltage": "Nennspannung des Akkus für kWh-Schätzung (V)",
-          "new_ah": "Kapazität neu (Ah, 0 = automatisch)"
+          "new_ah": "Kapazität neu (Ah, 0 = automatisch)",
+          "wallbox_energy_entity": "Wallbox: geladene Energie der Sitzung (evcc, für Ladeverluste)",
+          "wallbox_power_entity": "Wallbox: Ladeleistung (evcc, für den Wirkungsgrad)"
         },
         "data_description": {
           "gate_voltage_on": "Läuft der DC/DC-Wandler (Auto an oder lädt), liegt die 12-V-Batterie über ~13,5 V. Erst dann wird verbunden.",
@@ -57,7 +59,9 @@
           "start_delay": "Wartezeit nach dem Aufwachen (s)",
           "interval": "Abfrageintervall während der Leaf wach ist (s)",
           "nominal_voltage": "Nennspannung des Akkus für kWh-Schätzung (V)",
-          "new_ah": "Kapazität neu (Ah, 0 = automatisch)"
+          "new_ah": "Kapazität neu (Ah, 0 = automatisch)",
+          "wallbox_energy_entity": "Wallbox: geladene Energie der Sitzung (evcc, für Ladeverluste)",
+          "wallbox_power_entity": "Wallbox: Ladeleistung (evcc, für den Wirkungsgrad)"
         },
         "data_description": {
           "gate_voltage_on": "Läuft der DC/DC-Wandler (Auto an oder lädt), liegt die 12-V-Batterie über ~13,5 V. Erst dann wird verbunden.",
@@ -282,6 +286,82 @@
       },
       "vin": {
         "name": "Fahrgestellnummer"
+      },
+      "soc_dash": {
+        "name": "Ladestand (Tacho)"
+      },
+      "range_gom": {
+        "name": "Reichweite (Tacho)"
+      },
+      "range_own": {
+        "name": "Reichweite (eigene Prognose)"
+      },
+      "charge_full_at": {
+        "name": "Voll geladen um"
+      },
+      "charge_efficiency": {
+        "name": "Ladewirkungsgrad"
+      },
+      "charge_loss_last": {
+        "name": "Ladeverluste letzte Ladung"
+      },
+      "capacity_measured_kwh": {
+        "name": "Kapazität gemessen"
+      },
+      "full_cycles": {
+        "name": "Vollzyklen geschätzt"
+      },
+      "soh_loss_10k": {
+        "name": "SOH-Verlust je 10.000 km"
+      },
+      "full_charges": {
+        "name": "Ladungen auf 100 %"
+      },
+      "turtle_count": {
+        "name": "Schildkröten-Modus (Anzahl)"
+      },
+      "cabin_temp": {
+        "name": "Innenraumtemperatur"
+      },
+      "motor_temp": {
+        "name": "Motortemperatur"
+      },
+      "motor_torque": {
+        "name": "Motordrehmoment"
+      },
+      "insulation_raw": {
+        "name": "Isolationswert (roh)"
+      },
+      "gids": {
+        "name": "GIDs"
+      },
+      "pedal": {
+        "name": "Fahrpedal"
+      },
+      "steering_angle": {
+        "name": "Lenkwinkel"
+      },
+      "brake_pressure": {
+        "name": "Bremsdruck (roh)"
+      },
+      "lights": {
+        "name": "Licht (Lichtschalter)",
+        "state": {
+          "abblendlicht": "Abblendlicht",
+          "standlicht": "Standlicht",
+          "auto": "Automatik",
+          "aus": "Aus",
+          "unbekannt": "Unbekannt"
+        }
+      },
+      "battery_serial": {
+        "name": "Akku-Seriennummer"
+      },
+      "lbc_counter": {
+        "name": "BMS-Zähler (21 0C)"
+      },
+      "can_broadcasts": {
+        "name": "CAN-Broadcasts (ESP)"
       }
     },
     "binary_sensor": {
@@ -317,6 +397,9 @@
       },
       "dtc_present": {
         "name": "Fehlercode gespeichert"
+      },
+      "insulation_warning": {
+        "name": "Isolation auffällig"
       }
     },
     "button": {

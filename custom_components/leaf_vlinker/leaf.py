@@ -11,13 +11,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .dtc_titles import DTC_TITLES
+
 # CAN ids
 LBC_TX = "79B"  # Li-ion battery controller (BMS)
 LBC_RX = "7BB"
 VCM_TX = "797"  # vehicle control module / charger
 VCM_RX = "79A"
-BCM_TX = "743"  # body control / meter: odometer, tyre pressures
+BCM_TX = "743"  # meter (cluster): odometer, tyre pressures, range, dash SOC
 BCM_RX = "763"
+METER_TX, METER_RX = BCM_TX, BCM_RX
+HVAC_TX, HVAC_RX = "744", "764"  # climate control
+INV_TX, INV_RX = "784", "78C"  # inverter / motor controller
+ABS_TX, ABS_RX = "740", "760"  # ABS/VDC: pedal, steering angle, brake pressure, wheel speeds
+BODY_TX, BODY_RX = "745", "765"  # BCM: stalk switches (lights, wipers, indicators)
 
 NUM_CELLS = 96
 
@@ -68,9 +75,15 @@ def decode_battery(p: bytes) -> dict[str, Any]:
     else:
         raise DecodeError(f"21 01: unexpected length {n}")
 
+    current_1 = round(_s(p, 0, 4) / 1024.0, 2)
+    current_2 = round(_s(p, 6, 4) / 1024.0, 2)
+    # Current 2 (data bytes 6-9) matches the charger output within ~4 %; current 1 reads
+    # 15-35 % too high while charging (canair captures, LeafDash). Positive = into the pack.
+    current = current_2 if abs(current_2) < 700 else current_1
     out: dict[str, Any] = {
         "generation": generation,
-        "hv_current": round(_s(p, 0, 4) / 1024.0, 2),
+        "hv_current": current,
+        "hv_current_1": current_1,
         "hv_voltage": round(_u(p, 18, 2) / 100.0, 2),
         "hx": round(hx, 2),
         "soc": round(soc_raw / 10000.0, 2),
@@ -79,7 +92,24 @@ def decode_battery(p: bytes) -> dict[str, Any]:
     out["hv_power"] = round(out["hv_current"] * out["hv_voltage"] / 1000.0, 2)
     if not 0 <= out["soc"] <= 105 or not 0 < out["capacity_ah"] < 250:
         raise DecodeError(f"21 01: implausible values {out}")
+    lv = _u(p, 20, 2)  # 12 V battery as seen by the LBC, 1 mV resolution
+    if 6000 < lv < 20000:
+        out["aux_12v_lbc"] = round(lv / 1000.0, 3)
+    iso = _u(p, 22, 2)  # isolation monitor, unscaled (ZE1 range 157-1023)
+    if 0 < iso < 0xFFFF:
+        out["insulation_raw"] = iso
     return out
+
+
+# --------------------------------------------------------------------- 21 03
+def decode_cell_minmax(p: bytes) -> dict[str, Any]:
+    """LBC group 3: highest / lowest cell voltage (mV), a cheap live alternative to 21 02."""
+    if len(p) < 14:
+        raise DecodeError(f"21 03: unexpected length {len(p)}")
+    vmax, vmin = _u(p, 10, 2), _u(p, 12, 2)
+    if not 2000 <= vmin <= vmax <= 4500:
+        raise DecodeError(f"21 03: implausible {vmin}/{vmax}")
+    return {"cell_min_mv": vmin, "cell_max_mv": vmax, "cell_delta_mv": vmax - vmin}
 
 
 # --------------------------------------------------------------------- 21 02
@@ -149,13 +179,85 @@ def decode_shunts(p: bytes) -> dict[str, Any]:
 
 # --------------------------------------------------------------------- 21 61
 def decode_soh(p: bytes) -> dict[str, Any]:
-    """LBC group 0x61 (ZE1 only): SOH as shown by the car (/100 %)."""
+    """LBC group 0x61 (ZE1 health block): SOH (/100 %) and, per Battery-Emulator, more.
+
+    data bytes 0-1 Hx (/100 %), 2-3 SOH, 4 capacity bars, 5-6 unfiltered SOH,
+    7-8 internal SOH, 12-15 capacity (u32, 1/10000 Ah).
+    """
     if len(p) < 4:
         raise DecodeError(f"21 61: unexpected length {len(p)}")
     soh = _u(p, 2, 2) / 100.0
     if not 0 < soh <= 110:
         raise DecodeError(f"21 61: implausible SOH {soh}")
-    return {"soh": round(soh, 2)}
+    out: dict[str, Any] = {"soh": round(soh, 2)}
+    if len(p) >= 2 and 0 < _u(p, 0, 2) <= 20000:
+        out["hx_61"] = round(_u(p, 0, 2) / 100.0, 2)
+    if len(p) >= 5 and p[4] <= 12:
+        out["bars_bms"] = p[4]
+    if len(p) >= 7 and 0 < _u(p, 5, 2) <= 10000:
+        out["soh_raw"] = round(_u(p, 5, 2) / 100.0, 2)
+    if len(p) >= 16:
+        cap = _u(p, 12, 4) / 10000.0
+        if 1 < cap < 400:
+            out["capacity_ah_61"] = round(cap, 2)
+    return out
+
+
+# --------------------------------------------------------------------- 21 62
+TEMP_BINS = ["<35", "35-40", "40-45", "45-50", "50-55", "55-60", "60-65", ">65"]
+SOC_BINS = ["<20", "20-30", "30-40", "40-50", "50-60", "60-70", "70-85", ">85"]
+HISTOGRAMS = (  # LBC table order
+    ("temp_fahrtbeginn", TEMP_BINS),
+    ("temp_ladebeginn", TEMP_BINS),
+    ("temp_spitze_fahrt", TEMP_BINS),
+    ("temp_spitze_laden", TEMP_BINS),
+    ("soc_fahrtbeginn", SOC_BINS),
+    ("soc_ladebeginn", SOC_BINS),
+)
+
+
+def decode_lifetime(p: bytes) -> dict[str, Any]:
+    """LBC group 0x62: lifetime charge counters and usage histograms.
+
+    Layout from Battery-Emulator's "LBC history guide" (provisional): AC and quick charge
+    counts at data bytes 0-3, then seven tables of eight u16 counts, starting at byte 4
+    (ZE0/AZE0) or byte 6 (ZE1, reply 0x78 = 120 bytes incl. header). The last table counts
+    charges to 100 % (bin 7) and turtle events (bin 6).
+    """
+    if len(p) < 4 + 7 * 16:
+        raise DecodeError(f"21 62: unexpected length {len(p)}")
+    start = 6 if len(p) >= 6 + 7 * 16 else 4
+    tables = [[_u(p, start + t * 16 + i * 2, 2) for i in range(8)] for t in range(7)]
+    hist = {
+        name: dict(zip(bins, tables[t])) for t, (name, bins) in enumerate(HISTOGRAMS)
+    }
+    out: dict[str, Any] = {
+        "full_charges": tables[6][7],
+        "turtle_count": tables[6][6],
+        "lifetime_histograms": hist,
+    }
+    ac, qc = _u(p, 0, 2), _u(p, 2, 2)
+    if ac != 0xFFFF and qc != 0xFFFF:
+        out["lbc_ac_count"], out["lbc_qc_count"] = ac, qc
+    return out
+
+
+def _ascii(key: str, start: int, length: int, minimum: int = 4) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        raw = p[start : start + length]
+        text = bytes(b for b in raw if 0x20 <= b < 0x7F).decode("ascii").strip()
+        if len(text) < minimum:
+            raise DecodeError(f"{key}: implausible {raw.hex()}")
+        return {key: text}
+
+    return dec
+
+
+def decode_lbc_counter(p: bytes) -> dict[str, Any]:
+    """LBC group 0x0C: 32-bit counter (OBDb: 'battery controller distance counter', unit unknown)."""
+    if len(p) < 5:
+        raise DecodeError("21 0C: short reply")
+    return {"lbc_counter": _u(p, 1, 4)}
 
 
 # --------------------------------------------------------------------- VCM
@@ -224,7 +326,7 @@ def _tyre(key: str) -> Callable[[bytes], dict[str, Any]]:
 def decode_ambient(p: bytes) -> dict[str, Any]:
     if len(p) < 1 or p[0] == 0xFF:
         raise DecodeError("ambient: no value")
-    return {"ambient_temp": round(p[0] / 2.0 - 40.0, 1)}
+    return {"ambient_temp": round(p[0] / 2.0 - 40.5, 1)}  # 0.9 x - 40.9 °F
 
 
 REQ_BATTERY = LeafRequest("battery", LBC_TX, LBC_RX, "2101", decode_battery)
@@ -307,6 +409,144 @@ REQ_ECO = LeafRequest("eco_mode", VCM_TX, VCM_RX, "221318", _flag("eco_mode", la
 REQ_EPEDAL = LeafRequest("e_pedal", VCM_TX, VCM_RX, "22131A", _flag("e_pedal", lambda b: b == 0x04))
 REQ_VIN = LeafRequest("vin", VCM_TX, VCM_RX, "2181", decode_vin)
 
+# ------------------------------------------------------ meter (cluster) 743
+def decode_gom_range(p: bytes) -> dict[str, Any]:
+    """Range shown on the dash (km). 0 at start-up and 2047 with the car off are placeholders."""
+    if len(p) < 2:
+        raise DecodeError("range: short reply")
+    km = _u(p, 0, 2)
+    if km in (0, 2047) or km > 1000:
+        raise DecodeError(f"range: no value ({km})")
+    return {"range_gom": km}
+
+
+def decode_dash_soc(p: bytes) -> dict[str, Any]:
+    """SOC as the dash shows it: data byte 14 of the 22-byte reply (reads 100 with the car off)."""
+    if len(p) < 15 or p[14] > 100:
+        raise DecodeError("dash SOC: no value")
+    return {"soc_dash": p[14]}
+
+
+# ------------------------------------------------------------- HVAC 744
+def decode_hvac(p: bytes) -> dict[str, Any]:
+    """Climate control group 0x10 (answers in READY only)."""
+    if len(p) < 12:
+        raise DecodeError(f"21 10: unexpected length {len(p)}")
+    out: dict[str, Any] = {
+        "cabin_temp": p[1] - 40,
+        "hvac_ambient": p[0] - 40,
+        "evaporator_temp": p[2] - 40,
+        "sunload": p[3],
+        "hvac_ac_on": bool(p[10] & 0x80),
+        "blower_on": bool(p[11] & 0x80),
+        "blower_voltage": p[11] & 0x7F,
+    }
+    if len(p) >= 23:
+        out["compressor_rpm"] = _u(p, 21, 2)
+    if not -40 < out["cabin_temp"] < 90:
+        raise DecodeError(f"21 10: implausible {out}")
+    return out
+
+
+def decode_motor_temp(p: bytes) -> dict[str, Any]:
+    if len(p) < 1 or p[0] in (0x00, 0xFF):
+        raise DecodeError("motor temp: no value")
+    return {"motor_temp": p[0] - 40}
+
+
+def _signed16(key: str, div: float, ndigits: int = 1) -> Callable[[bytes], dict[str, Any]]:
+    def dec(p: bytes) -> dict[str, Any]:
+        if len(p) < 2:
+            raise DecodeError(f"{key}: short reply")
+        return {key: round(_s(p, 0, 2) / div, ndigits)}
+
+    return dec
+
+
+# ------------------------------------------------------------- BCM 745
+_ARROW_WIPER = (0x22, 0x09)
+_RAIN = {**dict.fromkeys((0x0F, 0x1F, 0x47, 0x87), 1), **dict.fromkeys((0x0D, 0x1D, 0x45, 0x85), 2),
+         **dict.fromkeys((0x0B, 0x13, 0x43, 0x83), 3), **dict.fromkeys((0x0A, 0x19, 0x41, 0x81), 4)}
+_WIPER = {**dict.fromkeys((0x0F, 0x0D, 0x0B, 0x0A), "aus"), **dict.fromkeys((0x1F, 0x1D, 0x13, 0x19), "auto"),
+          **dict.fromkeys((0x47, 0x45, 0x43, 0x41), "langsam"), **dict.fromkeys((0x87, 0x85, 0x83, 0x81), "schnell")}
+
+
+_HEAD_ON = {(0x02, 0xC0), (0x02, 0xC8), (0x02, 0xE0), (0x02, 0xE8)}
+_HEAD_AUTO = {(0x00, 0x10), (0x00, 0x18), (0x00, 0x30), (0x00, 0x38), (0x01, 0x10), (0x01, 0x18), (0x03, 0xC0), (0x03, 0xC8)}
+_POS_ON = {(0x02, 0x00), (0x02, 0x08), (0x03, 0x00)}
+_POS_AUTO = {(0x02, 0x20), (0x02, 0x28), (0x03, 0x08)}
+_HIGH = {**dict.fromkeys(((0x01, 0x10), (0x01, 0x18), (0x03, 0xC0), (0x03, 0xC8)), "an"),
+         **dict.fromkeys(((0x03, 0x00), (0x03, 0x08)), "auto"),
+         **dict.fromkeys(((0x00, 0x30), (0x00, 0x38), (0x02, 0x20), (0x02, 0xE0), (0x02, 0x28), (0x02, 0xE8)), "manuell")}
+_FOG = {(0x00, 0x18), (0x00, 0x38), (0x01, 0x18), (0x02, 0x08), (0x02, 0xC8), (0x02, 0x28), (0x02, 0xE8), (0x03, 0x08), (0x03, 0xC8)}
+
+
+def decode_stalks(p: bytes) -> dict[str, Any]:
+    """BCM group 0x09: stalk switches as raw lookup values.
+
+    Lookup tables from dalathegreat's 2018 poll list (via ObdInsight); not confirmed on a ZE1.
+    """
+    if len(p) < 3:
+        raise DecodeError("21 09: short reply")
+    wiper, l1, l2 = p[0], p[1], p[2]
+    arrows = wiper in _ARROW_WIPER
+    pair = (l1, l2)
+    if pair in _HEAD_ON:
+        light = "abblendlicht"
+    elif pair in _POS_ON:
+        light = "standlicht"
+    elif pair in _HEAD_AUTO or pair in _POS_AUTO:
+        light = "auto"
+    elif arrows:
+        light = "unbekannt"
+    else:
+        light = "aus" if l1 == 0x00 and l2 == 0x00 else "unbekannt"
+    return {
+        "lights": light,
+        "stalks": {
+            "fernlicht": None if arrows else _HIGH.get(pair),
+            "nebelscheinwerfer": None if arrows else pair in _FOG,
+            "blinker_links": arrows and l1 == 0x06,
+            "blinker_rechts": arrows and l1 == 0x0A,
+            "scheibenwischer": None if arrows else _WIPER.get(wiper),
+            "regenstufe": None if arrows else _RAIN.get(wiper),
+            "roh": f"{wiper:02X} {l1:02X} {l2:02X}",
+            "hinweis": "Zuordnung unbestätigt (dalathegreat 2018)",
+        },
+    }
+
+
+REQ_CELL_MINMAX = LeafRequest("cell_minmax", LBC_TX, LBC_RX, "2103", decode_cell_minmax)
+REQ_LIFETIME = LeafRequest("lifetime", LBC_TX, LBC_RX, "2162", decode_lifetime)
+REQ_LBC_COUNTER = LeafRequest("lbc_counter", LBC_TX, LBC_RX, "210C", decode_lbc_counter)
+REQ_PART_NO = LeafRequest("battery_part_no", LBC_TX, LBC_RX, "2183", _ascii("battery_part_no", 0, 7))
+REQ_SERIAL = LeafRequest("battery_serial", LBC_TX, LBC_RX, "2184", _ascii("battery_serial", 0, 16, 8))
+REQ_RANGE = LeafRequest("range_gom", METER_TX, METER_RX, "220E2E", decode_gom_range)
+REQ_DASH_SOC = LeafRequest("soc_dash", METER_TX, METER_RX, "220E2D", decode_dash_soc)
+REQ_HVAC = LeafRequest("hvac", HVAC_TX, HVAC_RX, "2110", decode_hvac)
+REQ_MOTOR_TEMP = LeafRequest("motor_temp", INV_TX, INV_RX, "221121", decode_motor_temp)
+REQ_INV_TORQUE = LeafRequest("inverter_torque", INV_TX, INV_RX, "221225", _signed16("inverter_torque", 64))
+REQ_TORQUE = LeafRequest("motor_torque", VCM_TX, VCM_RX, "221254", _signed16("motor_torque", 64))
+REQ_TORQUE_REQ = LeafRequest("motor_torque_request", VCM_TX, VCM_RX, "221128", _signed16("motor_torque_request", 64))
+REQ_HV_CURRENT_VCM = LeafRequest("hv_current_vcm", VCM_TX, VCM_RX, "221248", _signed16("hv_current_vcm", 2))
+REQ_PEDAL = LeafRequest("pedal", ABS_TX, ABS_RX, "221115", _byte("pedal", 0.5, ndigits=1))
+REQ_STEERING = LeafRequest("steering_angle", ABS_TX, ABS_RX, "221208", _signed16("steering_angle", 10))
+REQ_BRAKE = LeafRequest("brake_pressure", ABS_TX, ABS_RX, "221209", _byte("brake_pressure", 1, length=2))
+REQ_WHEELS = (
+    LeafRequest("wheel_fl", ABS_TX, ABS_RX, "221102", _byte("wheel_fl")),
+    LeafRequest("wheel_fr", ABS_TX, ABS_RX, "221103", _byte("wheel_fr")),
+    LeafRequest("wheel_rl", ABS_TX, ABS_RX, "221104", _byte("wheel_rl")),
+    LeafRequest("wheel_rr", ABS_TX, ABS_RX, "221105", _byte("wheel_rr")),
+)
+REQ_STALKS = LeafRequest("stalks", BODY_TX, BODY_RX, "2109", decode_stalks)
+
+# groups used by the session loop
+REQ_METER = (REQ_RANGE, REQ_DASH_SOC)  # only while the car is on or charging
+REQ_DRIVE = (REQ_HVAC, REQ_MOTOR_TEMP, REQ_INV_TORQUE, REQ_TORQUE, REQ_TORQUE_REQ, REQ_HV_CURRENT_VCM,
+             REQ_PEDAL, REQ_STEERING, REQ_BRAKE, *REQ_WHEELS, REQ_STALKS)  # READY only, grouped by unit
+REQ_RARE_LBC = (REQ_LIFETIME, REQ_LBC_COUNTER)
+REQ_STATIC = (REQ_PART_NO, REQ_SERIAL)  # once, then only in the full read-out
+
 REQ_LIVE = (REQ_GEAR, REQ_SPEED, REQ_MOTOR_POWER, REQ_RPM, REQ_AUX_POWER, REQ_AC_POWER)
 REQ_MODES = (REQ_EST_AC, REQ_EST_PTC, REQ_12V_VOLT, REQ_AC_ON, REQ_REAR_HEATER, REQ_ECO, REQ_EPEDAL)
 
@@ -354,21 +594,27 @@ def dtc_code(hi: int, lo: int) -> str:
     return f"{'PCBU'[hi >> 6]}{(hi >> 4) & 0x3}{hi & 0xF:X}{lo >> 4:X}{lo & 0xF:X}"
 
 
-def _dtc_entry(code: str, status: int, ftb: int | None = None) -> dict[str, Any]:
+def _dtc_entry(code: str, status: int, ftb: int | None = None, unit: str | None = None) -> dict[str, Any]:
     entry: dict[str, Any] = {"code": code if ftb is None else f"{code}-{ftb:02X}", "status": f"{status:02X}"}
     if code in DTC_TEXT:
         entry["text"] = DTC_TEXT[code]
+    title = DTC_TITLES.get(unit or "", {}).get(code)
+    if title is None and code[0] == "U":  # network codes are the same in every unit
+        title = DTC_TITLES["vcm"].get(code)
+    if title:
+        entry["titel"] = title
+        entry.setdefault("text", title)
     return entry
 
 
-def decode_dtc_uds(p: bytes) -> list[dict[str, Any]]:
+def decode_dtc_uds(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
     """Payload after ``59 02``: availability mask, then 4 bytes per DTC (3 code + status)."""
     out: list[dict[str, Any]] = []
     for i in range(1, len(p) - 3, 4):
         hi, lo, ftb, status = p[i], p[i + 1], p[i + 2], p[i + 3]
         if (hi, lo, ftb) == (0, 0, 0) or status == 0:
             continue
-        entry = _dtc_entry(dtc_code(hi, lo), status, ftb)
+        entry = _dtc_entry(dtc_code(hi, lo), status, ftb, unit)
         entry["aktiv"] = bool(status & 0x01)  # testFailed
         entry["bestaetigt"] = bool(status & 0x08)  # confirmedDTC (stored)
         entry["vorlaeufig"] = bool(status & 0x04)  # pendingDTC
@@ -376,14 +622,14 @@ def decode_dtc_uds(p: bytes) -> list[dict[str, Any]]:
     return out
 
 
-def decode_dtc_kwp(p: bytes) -> list[dict[str, Any]]:
+def decode_dtc_kwp(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
     """Payload after ``58``: count, then 3 bytes per DTC (2 code + status)."""
     out: list[dict[str, Any]] = []
     for i in range(1, len(p) - 2, 3):
         hi, lo, status = p[i], p[i + 1], p[i + 2]
         if (hi, lo) == (0, 0):
             continue
-        entry = _dtc_entry(dtc_code(hi, lo), status)
+        entry = _dtc_entry(dtc_code(hi, lo), status, unit=unit)
         # ISO 14230 status: bit 6/5 = storage state (11 = present now)
         entry["aktiv"] = (status & 0x60) == 0x60
         out.append(entry)
@@ -406,7 +652,7 @@ def ascii_or_hex(p: bytes) -> str:
     return p.hex().upper()
 
 
-def dtc_result(uds: bytes | None, kwp: bytes | None = None) -> dict[str, Any]:
+def dtc_result(uds: bytes | None, kwp: bytes | None = None, unit: str | None = None) -> dict[str, Any]:
     """Interpret the fault-memory replies of one unit (None = no answer, b'' = unusable)."""
     result: dict[str, Any] = {"antwort": False}
     for proto, p in (("UDS", uds), ("KWP2000", kwp)):
@@ -414,10 +660,10 @@ def dtc_result(uds: bytes | None, kwp: bytes | None = None) -> dict[str, Any]:
             continue
         result["antwort"] = True
         if proto == "UDS" and p[:2] == b"\x59\x02":
-            result.update(protokoll=proto, fehler=decode_dtc_uds(p[2:]))
+            result.update(protokoll=proto, fehler=decode_dtc_uds(p[2:], unit))
             return result
         if proto == "KWP2000" and p[:1] == b"\x58":
-            result.update(protokoll=proto, fehler=decode_dtc_kwp(p[1:]))
+            result.update(protokoll=proto, fehler=decode_dtc_kwp(p[1:], unit))
             return result
         if p[:1] == b"\x7f":
             result[f"abgelehnt_{proto.lower()}"] = p.hex().upper()
@@ -439,9 +685,9 @@ def ident_result(replies: dict[str, bytes | None]) -> dict[str, str]:
 
 
 ALL_REQUESTS: tuple[LeafRequest, ...] = (
-    REQ_POWER, REQ_CHARGE_MODE, REQ_PLUG, REQ_BATTERY, REQ_12V, REQ_ODO, REQ_OBC,
+    REQ_POWER, REQ_CHARGE_MODE, REQ_PLUG, REQ_BATTERY, REQ_CELL_MINMAX, REQ_12V, REQ_ODO, REQ_OBC,
     *REQ_LIVE, REQ_CELLS, REQ_TEMPS, REQ_SHUNTS, REQ_AMBIENT, *REQ_MODES,
-    REQ_SOH, REQ_QC, REQ_L1L2, REQ_VIN, *REQ_TYRES,
+    REQ_SOH, REQ_QC, REQ_L1L2, REQ_VIN, *REQ_TYRES, *REQ_METER, *REQ_DRIVE, *REQ_RARE_LBC, *REQ_STATIC,
 )
 
 
@@ -467,13 +713,45 @@ def decode_record(replies: dict[str, str]) -> tuple[dict[str, Any], dict[str, An
         for key, name, tx, rx in ECUS:
             def get(req: str, tx: str = tx) -> bytes | None:
                 return raw.get(f"{tx}:{req}")
-            unit = {"name": name, "adresse": f"{tx}/{rx}", **dtc_result(get(DTC_UDS), get(DTC_KWP))}
+            unit = {"name": name, "adresse": f"{tx}/{rx}", **dtc_result(get(DTC_UDS), get(DTC_KWP), key)}
             ident = ident_result({did: get(did) for did in ID_REQUESTS})
             if ident:
                 unit["antwort"] = True
                 unit["kennung"] = ident
             units[key] = unit
     return values, units
+
+
+# ------------------------------------------------------ passive broadcasts
+# EV-CAN messages (OVMS / dalathegreat). Whether they reach the OBD socket of a ZE1 is disputed;
+# the ESP logger reports every id it hears, and these are decoded if they show up.
+def decode_broadcasts(seen: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {"can_broadcasts": len(seen), "can_broadcast_list": dict(sorted(seen.items()))}
+
+    def data(can_id: str) -> bytes | None:
+        info = seen.get(can_id)
+        try:
+            return bytes.fromhex(info["daten"]) if info else None
+        except (KeyError, ValueError):
+            return None
+
+    if (d := data("5BC")) and len(d) >= 6:
+        g = (d[0] << 2) | (d[1] >> 6)
+        if g != 1023:
+            out["gids_max" if d[5] & 0x10 else "gids_can"] = g
+    if (d := data("1DC")) and len(d) >= 3:
+        out["power_limit_out_kw"] = round(((d[0] << 2) | (d[1] >> 6)) / 4.0, 2)
+        out["power_limit_in_kw"] = round((((d[1] & 0x3F) << 4) | (d[2] >> 4)) / 4.0, 2)
+    if (d := data("55B")) and len(d) >= 2:
+        soc = ((d[0] << 2) | (d[1] >> 6)) / 10.0
+        if soc <= 100:
+            out["soc_can"] = soc
+    if (d := data("1DB")) and len(d) >= 4:
+        raw = (d[0] << 3) | (d[1] >> 5)
+        amps = (raw - 2048 if raw & 0x400 else raw) / 2.0
+        out["hv_current_can"] = -amps  # OVMS: positive = discharge; here positive = into the pack
+        out["hv_voltage_can"] = ((d[2] << 2) | (d[3] >> 6)) / 2.0
+    return out
 
 
 # --------------------------------------------------------------- ISO-TP / ELM

@@ -87,6 +87,32 @@ Pin 4/5, Echtzeituhr DS3231 an GPIO32/33.
 - In ESPHome beim Gerät „Darf Home-Assistant-Aktionen ausführen“ ist nicht nötig
   (Events mit Präfix `esphome.` sind erlaubt).
 
+## Neu in 0.5.0: alles, was sich auslesen oder berechnen lässt
+
+Wichtige Werte stehen unter „Sensoren“, technische unter „Diagnose“.
+
+| Gruppe | Neu |
+|---|---|
+| Akku | Strom jetzt aus dem genaueren zweiten Stromwert des BMS (der erste liest beim Laden 15–35 % zu hoch; beide und der VCM-Strom als Attribut), 12-V-Spannung vom BMS (1 mV statt 80 mV), Min/Max-Zelle bei jeder Abfrage (21 03) |
+| Tacho | Ladestand wie im Tacho (mit Abstand zum BMS-Wert), Reichweite wie im Tacho |
+| Gesundheit | SOH ungefiltert + Kapazität aus dem Gesundheitsblock (Attribute), Balken direkt vom BMS, Isolationswert (roh) + „Isolation auffällig“ (fällt unter 60 % des eigenen Mittels), Ladungen auf 100 %, Schildkröten-Modus (Anzahl) und Lebenslauf-Histogramme (Temperatur/Ladestand bei Fahrt- und Ladebeginn), Seriennummer + Teilenummer des Akkus, BMS-Zähler 21 0C |
+| Berechnet | Ladeverluste je Ladung (Wallbox-kWh gegen kWh in den Akku), Ladewirkungsgrad live, gemessene Kapazität (Energie je % Ladestand), Vollzyklen, SOH-Verlust je 10.000 km, GIDs, eigene Reichweite aus dem Verbrauch der letzten Strecken, „Voll geladen um“ |
+| Fahrt (nur im READY) | Innenraum-, Verdampfer-, Motortemperatur, Kompressordrehzahl, Gebläse, Drehmoment (Ist/Soll/Inverter), Fahrpedal, Lenkwinkel, Bremsdruck (roh), Raddrehzahlen, Lichtschalter/Wischer/Blinker (Zuordnung unbestätigt) |
+| Fahrten (ESP-Logger) | Energie fürs Fahren, Rekuperation, Klima, Nebenverbraucher, Spitzenleistung, niedrigste Spannung; Reifendruck während der Fahrt |
+| Fehlercodes | Klartext-Titel für 539 Codes aus dem Nissan-Werkstatthandbuch 2019 (englisch, je Steuergerät) |
+| CAN-Broadcasts (ESP) | Der Logger hört passiv mit und meldet alle CAN-IDs; erscheinen 0x5BC/0x1DC/0x55B/0x1DB, werden echte GIDs, Leistungsgrenzen, Ladestand und Strom ausgewertet |
+
+Ladeverluste und Wirkungsgrad nutzen die evcc-Sensoren der Wallbox (in den Optionen wählbar) und
+werden nur berechnet, wenn der Leaf selbst „AC (Wallbox)“ meldet. Alle Rechenwerte sind
+Schätzungen und als solche beschriftet.
+
+### Quellen und Lizenzen
+
+Byte-Positionen: canair (philipkocanda/canair, MIT), OBDb Nissan-Leaf, Battery-Emulator
+(dalathegreat), dalathegreat/leaf_can_bus_messages, OVMS, LeafDash. Die Fehlercode-Titel in
+`dtc_titles.py` stammen aus dem canair-Profil (MIT License, Copyright (c) 2025-2026 The canair
+contributors).
+
 ## Installation
 
 1. Ordner `custom_components/leaf_vlinker` nach `/config/custom_components/` kopieren
@@ -102,7 +128,9 @@ Wichtig: Der Dongle darf nicht gleichzeitig mit dem iPhone (LeafSpy) verbunden s
 ## Technik
 
 ELM327: `ATZ ATE0 ATL0 ATS0 ATH1 ATSP6 ATCAF1`, Ziel je Steuergerät mit `ATSH`,
-`ATFCSH`, `ATFCSD300000`, `ATFCSM1`, `ATCRA`. LBC 79B/7BB: 21 01, 21 02, 21 04,
-21 06, 21 61. VCM 797/79A: 22 1304, 22 114E, 22 1234, 22 1183, 22 1236, 22 1203,
-22 1205. Byte-Positionen nach Dala's Leaf-CAN-Tabellen und dem OVMS-Leaf-Modul.
+`ATFCSH`, `ATFCSD300000`, `ATFCSM1`, `ATCRA`. LBC 79B/7BB: 21 01, 21 02, 21 03,
+21 04, 21 06, 21 0C, 21 61, 21 62, 21 83, 21 84. VCM 797/79A: 22 1304, 22 114E, 22 1234,
+22 1183, 22 1236, 22 1203, 22 1205, 22 1128, 22 1248, 22 1254 u. a. Tacho 743: 22 0E01,
+0E25–0E28, 0E2D, 0E2E. Klima 744: 21 10. Inverter 784: 22 1121, 22 1225. ABS 740:
+22 1102–1105, 1115, 1208, 1209. BCM 745: 21 09. Nur lesende Dienste (21/22/19/18). Byte-Positionen nach Dala's Leaf-CAN-Tabellen und dem OVMS-Leaf-Modul.
 Tests: `pytest tests/` (Decoder mit echten Mitschnitten, Wach-Logik mit Fake-Dongle).

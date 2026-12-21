@@ -63,7 +63,7 @@ def test_cell_stats():
 def test_odo_tyres_ambient():
     assert leaf.decode_reply(leaf.REQ_ODO, frames_for(b"\x62\x0e\x01\x00\xb9\xb4", "763")) == {"odometer": 47540}
     assert leaf.decode_reply(leaf.REQ_TYRES[0], frames_for(b"\x62\x0e\x26\x8c", "763")) == {"tyre_fl": 2.41}
-    assert leaf.decode_reply(leaf.REQ_AMBIENT, frames_for(b"\x62\x11\x5d\x64", "79A")) == {"ambient_temp": 10.0}
+    assert leaf.decode_reply(leaf.REQ_AMBIENT, frames_for(b"\x62\x11\x5d\x64", "79A")) == {"ambient_temp": 9.5}
 
 
 def test_parked_with_car_on_is_no_trip() -> None:
