@@ -235,6 +235,7 @@ class LeafStatusSensor(LeafEntity, SensorEntity):
             "zusatz_sensor": c.extra_entity,
             "fahrzeug_generation": c.data.get("generation"),
             "dongle": c.gatt_info.get("elm"),
+            "quelle": "ESPHome-Logger" if c.source == "esp" else "vLinker (Bluetooth)",
         }
 
     @callback

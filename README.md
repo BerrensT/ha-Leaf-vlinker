@@ -65,6 +65,21 @@ Zusätzliche Live-Werte aus der VCM: Fahrstufe, Geschwindigkeit, Motorleistung,
 Drehzahl, Nebenverbraucher, Klimaleistung, PTC-Heizung/Kompressor geschätzt,
 12-V-Spannung, Klima an, Heckscheibenheizung, Eco, e-Pedal.
 
+## ESP32-Logger statt vLinker (ab 0.4.0)
+
+`esphome/leaf-obd.yaml` + Komponente `esphome/components/leaf_obd`: ein LilyGO
+T-CAN485 (ESP32 mit CAN) direkt am OBD-Stecker. Strom über **Pin 8** (nur bei
+eingeschaltetem Auto, über 12→5-V-Wandler und Sicherung), CAN an Pin 6/14, Masse
+Pin 4/5, Echtzeituhr DS3231 an GPIO32/33.
+
+- Fragt dieselben Werte ab wie der vLinker (nur lesende Dienste 21/22/19/18).
+- Speichert jeden Zyklus in einem 768-kB-Ringpuffer im Flash (unterwegs ohne WLAN).
+- Zu Hause schickt er alles als Event `esphome.leaf_obd_record` an HA; die
+  Integration wertet die Datensätze mit ihrem Zeitstempel aus (Fahrten, Ladungen,
+  Akku-Gesundheit, Fehlercodes). Kein MQTT-Passwort nötig.
+- In ESPHome beim Gerät „Darf Home-Assistant-Aktionen ausführen“ ist nicht nötig
+  (Events mit Präfix `esphome.` sind erlaubt).
+
 ## Installation
 
 1. Ordner `custom_components/leaf_vlinker` nach `/config/custom_components/` kopieren

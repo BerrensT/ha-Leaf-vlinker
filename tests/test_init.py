@@ -261,3 +261,41 @@ async def test_scan_button_never_wakes(hass: HomeAssistant, fake_elm) -> None:
         await hass.services.async_call("button", "press", {"entity_id": "button.leaf_akku_komplett_auslesen"}, blocking=True)
     await hass.async_block_till_done()
     assert fake_elm.instances == []
+
+
+async def test_esphome_records(hass: HomeAssistant, fake_elm) -> None:
+    """Buffered records of the ESPHome logger are evaluated like live readings."""
+    import json as _json
+
+    trips, dtcs = [], []
+    hass.bus.async_listen("leaf_vlinker_fahrt", lambda e: trips.append(e.data))
+    hass.bus.async_listen("leaf_vlinker_fehlercodes", lambda e: dtcs.append(e.data))
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    batt = leaf.payload_from_lines(ZE1_2101, "7BB").hex().upper()
+
+    def rec(t, c, extra=None, km=47540):
+        r = {"79B:2101": batt, "797:221304": "62130480", "797:22114E": "62114E00",
+             "743:220E01": "620E01" + km.to_bytes(3, "big").hex().upper()}
+        r.update(extra or {})
+        return {"payload": _json.dumps({"s": c, "t": t, "c": c, "k": "zyklus", "r": r})}
+
+    t0 = 1_766_300_000
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(t0, 1, {
+        "797:1902FF": "5902FF0AA10009", "79B:1902FF": "7F1911", "79B:1802FF00": "5800",
+        "797:2181": "6181" + b"SJNFAAZE1U0012345".hex().upper(),
+    }))
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 60, 2, km=47552))
+    await hass.async_block_till_done()
+    assert float(_st(hass, "sensor.leaf_akku_ladestand_bms")) == pytest.approx(80.4)
+    assert _st(hass, "sensor.leaf_akku_fehlercodes") == "1"
+    assert dtcs and dtcs[0]["neu"][0]["code"] == "P0AA1-00"
+    assert _st(hass, "sensor.leaf_akku_fahrgestellnummer") == "SJNFAAZE1U0012345"
+    assert hass.states.get("sensor.leaf_akku_status").attributes["quelle"] == "ESPHome-Logger"
+    # a record 2 h later = new drive: the first session (0 km) is not a trip, the next one is
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 7200, 1, km=47552))
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 7260, 2, km=47570))
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 9999, 1, km=47570))
+    await hass.async_block_till_done()
+    assert [t["km"] for t in trips] == [12, 18]
+    assert fake_elm.instances == []  # the vLinker was never contacted

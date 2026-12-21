@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import json
 import logging
 from typing import Any
 
@@ -50,7 +51,8 @@ _LOGGER = logging.getLogger(__name__)
 TRUTHY = {STATE_ON, "true", "charging", "laden"}
 RETRY_DELAY = 120  # s before a new attempt after an error while the car stays awake
 SCAN_EVERY = 6 * 3600  # s between automatic full read-outs (fault codes of all units)
-ID_REQUESTS = ("22F187", "22F18C", "22F195")  # spare part no., serial no., software version
+ESP_EVENT = "esphome.leaf_obd_record"  # records of the ESPHome logger (esphome/leaf-obd.yaml)
+ESP_SESSION_GAP = 300  # s without a record = car switched off
 
 
 class _GateClosed(Exception):
@@ -84,6 +86,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.cell_stats: dict[str, Any] | None = None
         self._cell_stats_at: datetime | None = None
         self.scan: dict[str, Any] | None = None
+        self.source = "ble"
+        self._esp_last: tuple[datetime, int] | None = None
+        self._esp_timer: CALLBACK_TYPE | None = None
+        self._esp_scan: tuple[int, dict[str, Any]] | None = None
         self._scan_requested = False
 
     # ---------------------------------------------------------------- options
@@ -143,6 +149,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._merge(self._scan_values())
         entities = [self.voltage_entity] + ([self.extra_entity] if self.extra_entity else [])
         self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
+        self._unsubs.append(self.hass.bus.async_listen(ESP_EVENT, self._on_esp_record))
         self._evaluate()
 
     async def async_stop(self) -> None:
@@ -150,6 +157,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             unsub()
         self._unsubs.clear()
         self._cancel_timer()
+        if self._esp_timer is not None:
+            self._esp_timer()
+            self._esp_timer = None
         await self._stop_session()
 
     @callback
@@ -352,22 +362,69 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             values.update(await self._safe(elm, leaf.REQ_L1L2))
             values.update(await self._safe(elm, leaf.REQ_VIN))
 
+        self._process(values, dt_util.now())
+        if self._scan_due():
+            await self._full_scan(elm)
+
+    def _process(self, values: dict[str, Any], now: datetime) -> None:
+        """Evaluate one set of readings (live from the vLinker or a buffered ESP record)."""
+        battery = "capacity_ah" in values and "soc" in values
         if battery:
-            ah = battery["capacity_ah"]
-            values["capacity_kwh"] = round(ah * self.nominal_voltage / 1000.0, 2)
-            values["energy_kwh"] = round(values["capacity_kwh"] * battery["soc"] / 100.0, 2)
-            self._track_resistance(battery["hv_voltage"], battery["hv_current"])
-            self.last_success = dt_util.utcnow()
+            values["capacity_kwh"] = round(values["capacity_ah"] * self.nominal_voltage / 1000.0, 2)
+            values["energy_kwh"] = round(values["capacity_kwh"] * values["soc"] / 100.0, 2)
+            self._track_resistance(values["hv_voltage"], values["hv_current"])
+            self.last_success = dt_util.as_utc(now)
             self.last_error = None
         self._merge(values)
         if values.get("cells_mv"):
-            self._update_cell_stats(values["cells_mv"])
+            self._update_cell_stats(values["cells_mv"], now)
         if battery:
-            self._update_health()
-            self._handle_events(self.tracker.update(self.data, dt_util.now()))
+            self._update_health(now)
+            self._handle_events(self.tracker.update(self.data, now))
         self.async_set_updated_data(self.data)
-        if self._scan_due():
-            await self._full_scan(elm)
+
+    # ------------------------------------------------------- ESPHome logger
+    @callback
+    def _on_esp_record(self, event: Event) -> None:
+        try:
+            rec = json.loads(event.data.get("payload") or "{}")
+            replies = rec.get("r") or {}
+            values, units = leaf.decode_record(replies)
+        except (ValueError, TypeError, AttributeError) as err:
+            _LOGGER.warning("ESP-Datensatz unlesbar: %s", err)
+            return
+        ts = rec.get("t") or 0
+        now = dt_util.as_local(dt_util.utc_from_timestamp(ts)) if ts > 1_600_000_000 else dt_util.now()
+        cycle = rec.get("c") or 0
+        last = self._esp_last
+        if last is not None and ((now - last[0]).total_seconds() > ESP_SESSION_GAP or cycle < last[1]):
+            self._handle_events(self.tracker.session_ended(last[0]))  # car was switched off in between
+            self._last_iv = None
+        self._esp_last = (now, cycle)
+        self.source = "esp"
+        if values:
+            self._process(values, now)
+        if units is not None:
+            # a long read-out may be split over several records of the same cycle
+            if self._esp_scan is not None and self._esp_scan[0] == cycle:
+                units = {k: (u if u["antwort"] else self._esp_scan[1].get(k, u)) for k, u in units.items()}
+            self._esp_scan = (cycle, units)
+            vin = {"vin": values["vin"]} if "vin" in values else {}
+            self._finish_scan(units, vin, now)
+        self._arm_esp_timeout()
+
+    def _arm_esp_timeout(self) -> None:
+        if self._esp_timer is not None:
+            self._esp_timer()
+        self._esp_timer = async_call_later(self.hass, ESP_SESSION_GAP, self._esp_timeout)
+
+    @callback
+    def _esp_timeout(self, _now: datetime) -> None:
+        self._esp_timer = None
+        if self._esp_last is not None and (dt_util.now() - self._esp_last[0]).total_seconds() >= ESP_SESSION_GAP - 5:
+            self._handle_events(self.tracker.session_ended(self._esp_last[0]))
+            self._esp_last = None
+            self.async_update_listeners()
 
     # ------------------------------------------------------------- full scan
     async def _raw(self, elm: ElmBle, tx: str, rx: str, request: str) -> bytes | None:
@@ -383,23 +440,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return b""
 
     async def _read_dtcs(self, elm: ElmBle, tx: str, rx: str) -> dict[str, Any]:
-        result: dict[str, Any] = {"antwort": False}
-        for proto, request in (("UDS", leaf.DTC_UDS), ("KWP2000", leaf.DTC_KWP)):
-            p = await self._raw(elm, tx, rx, request)
-            if p is None:
-                continue
-            result["antwort"] = True
-            if proto == "UDS" and p[:2] == b"\x59\x02":
-                result.update(protokoll=proto, fehler=leaf.decode_dtc_uds(p[2:]))
-                return result
-            if proto == "KWP2000" and p[:1] == b"\x58":
-                result.update(protokoll=proto, fehler=leaf.decode_dtc_kwp(p[1:]))
-                return result
-            if p[:1] == b"\x7f":
-                result[f"abgelehnt_{proto.lower()}"] = p.hex().upper()
-            elif p:
-                result[f"antwort_{proto.lower()}"] = p.hex().upper()
-        return result
+        uds = await self._raw(elm, tx, rx, leaf.DTC_UDS)
+        if uds is not None and uds[:2] == b"\x59\x02":
+            return leaf.dtc_result(uds)
+        return leaf.dtc_result(uds, await self._raw(elm, tx, rx, leaf.DTC_KWP))
 
     async def _full_scan(self, elm: ElmBle) -> None:
         """Read everything that can be read without changing anything in the car.
@@ -414,22 +458,21 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key, name, tx, rx in leaf.ECUS:
             unit = {"name": name, "adresse": f"{tx}/{rx}", **await self._read_dtcs(elm, tx, rx)}
             if unit["antwort"]:
-                ident: dict[str, str] = {}
-                for did in ID_REQUESTS:
-                    p = await self._raw(elm, tx, rx, did)
-                    if p and p[:3] == bytes.fromhex("62" + did[2:]):
-                        ident[did[2:]] = leaf.ascii_or_hex(p[3:])
+                ident = leaf.ident_result({did: await self._raw(elm, tx, rx, did) for did in leaf.ID_REQUESTS})
                 if ident:
                     unit["kennung"] = ident
             units[key] = unit
         vin = await self._safe(elm, leaf.REQ_VIN)
+        self._finish_scan(units, vin, dt_util.now())
+
+    def _finish_scan(self, units: dict[str, Any], vin: dict[str, Any], when: datetime) -> None:
         codes = [
             {"steuergeraet": u["name"], **f} for u in units.values() for f in u.get("fehler", [])
         ]
         old = {(c["steuergeraet"], c["code"]) for c in (self.scan or {}).get("codes", [])}
         new = [c for c in codes if (c["steuergeraet"], c["code"]) not in old]
         self.scan = {
-            "zeit": dt_util.now().isoformat(timespec="seconds"),
+            "zeit": when.isoformat(timespec="seconds"),
             "codes": codes,
             "steuergeraete": units,
             "antworten": sum(1 for u in units.values() if u["antwort"]),
@@ -466,8 +509,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     # --------------------------------------------------------------- tracking
-    def _update_cell_stats(self, cells: list[int | None]) -> None:
-        now = dt_util.utcnow()
+    def _update_cell_stats(self, cells: list[int | None], now: datetime) -> None:
         if self._cell_stats_at is not None and (now - self._cell_stats_at).total_seconds() < 3600:
             return  # at most one sample per hour so long drives don't dominate
         self._cell_stats_at = now
@@ -529,7 +571,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return round(health.median(self.r_estimates), 1)
 
-    def _update_health(self) -> None:
+    def _update_health(self, now: datetime) -> None:
         new_ah = float(self._opt(CONF_NEW_AH, 0)) or None
         diag = health.diagnose(self.data, new_ah, self.resistance, health.trend(self.history, "soh"))
         self._merge(diag)
@@ -541,7 +583,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "temp": self.data.get("temp_avg"),
             "r_mohm": self.resistance,
         }
-        self.history = health.add_daily(self.history, dt_util.now().date(), sample)
+        self.history = health.add_daily(self.history, now.date(), sample)
         t_soh = health.trend(self.history, "soh")
         t_ah = health.trend(self.history, "ah")
         self._merge(

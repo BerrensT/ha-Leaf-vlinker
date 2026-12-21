@@ -4,6 +4,10 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
 namespace esphome {
 namespace leaf_obd {
 
@@ -55,6 +59,16 @@ static const uint16_t ECUS[][2] = {
 };
 static const char *const SCAN_REQUESTS[] = {"1902FF", "1802FF00", "22F187", "22F18C", "22F195"};
 static std::vector<Request> scan_list;
+
+static std::string fmt(const char *f, ...) __attribute__((format(printf, 1, 2)));
+static std::string fmt(const char *f, ...) {
+  char buf[128];
+  va_list args;
+  va_start(args, f);
+  int n = vsnprintf(buf, sizeof(buf), f, args);
+  va_end(args);
+  return std::string(buf, n < 0 ? 0 : (n < (int) sizeof(buf) ? n : sizeof(buf) - 1));
+}
 
 static void hex_append(std::string &out, const uint8_t *d, size_t n) {
   static const char *H = "0123456789ABCDEF";
@@ -136,7 +150,7 @@ void LeafObd::start_cycle_(uint32_t now) {
     if (t.is_valid())
       ts = t.timestamp;
   }
-  this->record_ = str_sprintf("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
+  this->record_ = fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
                               (unsigned) ts, (unsigned) this->cycle_, this->scan_cycle_ ? "scan" : "zyklus");
   this->record_has_values_ = false;
   this->cycle_running_ = true;
@@ -227,14 +241,14 @@ void LeafObd::finish_request_(bool ok) {
     uint32_t ts = 0;
     if (this->clock_ != nullptr && this->clock_->now().is_valid())
       ts = this->clock_->now().timestamp;
-    this->record_ = str_sprintf("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
+    this->record_ = fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
                                 (unsigned) ts, (unsigned) this->cycle_, this->scan_cycle_ ? "scan" : "zyklus");
     this->record_has_values_ = false;
   }
   // key "79B:2101", value = whole reply incl. SID (61 01 ... / 7F ...)
   if (this->record_has_values_)
     this->record_ += ",";
-  this->record_ += str_sprintf("\"%03X:%s\":\"", req->tx, req->hex);
+  this->record_ += fmt("\"%03X:%s\":\"", req->tx, req->hex);
   hex_append(this->record_, this->rx_buf_.data(), this->rx_buf_.size());
   this->record_ += "\"";
   this->record_has_values_ = true;

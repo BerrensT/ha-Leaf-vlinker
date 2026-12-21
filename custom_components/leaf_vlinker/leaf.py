@@ -406,6 +406,76 @@ def ascii_or_hex(p: bytes) -> str:
     return p.hex().upper()
 
 
+def dtc_result(uds: bytes | None, kwp: bytes | None = None) -> dict[str, Any]:
+    """Interpret the fault-memory replies of one unit (None = no answer, b'' = unusable)."""
+    result: dict[str, Any] = {"antwort": False}
+    for proto, p in (("UDS", uds), ("KWP2000", kwp)):
+        if p is None:
+            continue
+        result["antwort"] = True
+        if proto == "UDS" and p[:2] == b"\x59\x02":
+            result.update(protokoll=proto, fehler=decode_dtc_uds(p[2:]))
+            return result
+        if proto == "KWP2000" and p[:1] == b"\x58":
+            result.update(protokoll=proto, fehler=decode_dtc_kwp(p[1:]))
+            return result
+        if p[:1] == b"\x7f":
+            result[f"abgelehnt_{proto.lower()}"] = p.hex().upper()
+        elif p:
+            result[f"antwort_{proto.lower()}"] = p.hex().upper()
+    return result
+
+
+ID_REQUESTS = ("22F187", "22F18C", "22F195")  # spare part no., serial no., software version
+
+
+def ident_result(replies: dict[str, bytes | None]) -> dict[str, str]:
+    ident: dict[str, str] = {}
+    for did in ID_REQUESTS:
+        p = replies.get(did)
+        if p and p[:3] == bytes.fromhex("62" + did[2:]):
+            ident[did[2:]] = ascii_or_hex(p[3:])
+    return ident
+
+
+ALL_REQUESTS: tuple[LeafRequest, ...] = (
+    REQ_POWER, REQ_CHARGE_MODE, REQ_PLUG, REQ_BATTERY, REQ_12V, REQ_ODO, REQ_OBC,
+    *REQ_LIVE, REQ_CELLS, REQ_TEMPS, REQ_SHUNTS, REQ_AMBIENT, *REQ_MODES,
+    REQ_SOH, REQ_QC, REQ_L1L2, REQ_VIN, *REQ_TYRES,
+)
+
+
+def decode_record(replies: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Decode one record of the ESPHome logger: {"79B:2101": "6101...", ...}.
+
+    Returns the decoded values and, if the record holds fault-memory replies, the
+    per-unit scan results (same shape as the vLinker full read-out).
+    """
+    raw = {k.upper(): bytes.fromhex(v) for k, v in replies.items() if v and len(v) % 2 == 0}
+    values: dict[str, Any] = {}
+    for req in ALL_REQUESTS:
+        p = raw.get(f"{req.tx}:{req.request}".upper())
+        if not p or not p.startswith(req.response_prefix):
+            continue
+        try:
+            values.update(req.decoder(p[len(req.response_prefix):]))
+        except DecodeError:
+            continue
+    units: dict[str, Any] | None = None
+    if any(k.endswith(":" + DTC_UDS) or k.endswith(":" + DTC_KWP) for k in raw):
+        units = {}
+        for key, name, tx, rx in ECUS:
+            def get(req: str, tx: str = tx) -> bytes | None:
+                return raw.get(f"{tx}:{req}")
+            unit = {"name": name, "adresse": f"{tx}/{rx}", **dtc_result(get(DTC_UDS), get(DTC_KWP))}
+            ident = ident_result({did: get(did) for did in ID_REQUESTS})
+            if ident:
+                unit["antwort"] = True
+                unit["kennung"] = ident
+            units[key] = unit
+    return values, units
+
+
 # --------------------------------------------------------------- ISO-TP / ELM
 def parse_elm_lines(lines: list[str], rx: str) -> list[bytes]:
     """Turn ELM327 output (ATH1 ATS0, CAN 11 bit) into raw CAN frames from ``rx``."""
