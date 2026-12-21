@@ -138,10 +138,11 @@ def decode_shunts(p: bytes) -> dict[str, Any]:
     """LBC group 6: balancing shunts, 4 cells per byte (order 8-4-2-1)."""
     if len(p) < 24:
         raise DecodeError(f"21 06: unexpected length {len(p)}")
+    # OVMS reads the bits inverted (balancing.flip()): a cleared bit = shunt active.
     active = []
     for i in range(24):
         for bit, mask in enumerate((0x08, 0x04, 0x02, 0x01)):
-            if p[i] & mask:
+            if not p[i] & mask:
                 active.append(i * 4 + bit + 1)
     return {"shunts_active": active, "shunts_count": len(active)}
 

@@ -89,5 +89,5 @@ def test_isotp_sequence_error():
 
 
 def test_shunts():
-    data = bytes([0x08] + [0] * 22 + [0x01])
+    data = bytes([0xF7] + [0xFF] * 22 + [0xFE])
     assert leaf.decode_reply(leaf.REQ_SHUNTS, frames_for(b"\x61\x06" + data))["shunts_active"] == [1, 96]

@@ -27,6 +27,8 @@ HEAVY_EVERY = 5
 RARE_EVERY = 60
 
 # BLE names of ELM327 dongles that are offered in the config flow
+# GATT services of ELM327 BLE dongles (vLinker MC+ advertises 18F0 without a name)
+SERVICE_HINTS = ("000018f0-0000-1000-8000-00805f9b34fb", "e7810a71-73ae-499d-8c15-faa9aef0c3f2")
 NAME_HINTS = ("vlink", "obd", "elm", "ios-vlink", "vgate", "lelink", "veepeak", "icar")
 
 STATUS_SLEEPING = "schlaeft"

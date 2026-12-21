@@ -29,6 +29,7 @@ from .const import (
     DEFAULT_START_DELAY,
     DOMAIN,
     NAME_HINTS,
+    SERVICE_HINTS,
 )
 
 MANUAL = "__manual__"
@@ -59,7 +60,9 @@ def _gate_schema(values: dict[str, Any]) -> vol.Schema:
 
 def _looks_like_obd(info: BluetoothServiceInfoBleak) -> bool:
     name = (info.name or "").lower()
-    return any(h in name for h in NAME_HINTS)
+    if any(h in name for h in NAME_HINTS):
+        return True
+    return any(u.lower() in SERVICE_HINTS for u in info.service_uuids)
 
 
 class LeafVlinkerConfigFlow(ConfigFlow, domain=DOMAIN):

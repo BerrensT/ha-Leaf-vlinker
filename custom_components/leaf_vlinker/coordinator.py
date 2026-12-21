@@ -311,7 +311,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if cycle % HEAVY_EVERY == 0:
             values.update(await self._safe(elm, leaf.REQ_CELLS))
             values.update(await self._safe(elm, leaf.REQ_TEMPS))
-            values.update(await self._safe(elm, leaf.REQ_SHUNTS))
+            if charging:  # balancing only happens while charging; reading is unreliable otherwise
+                values.update(await self._safe(elm, leaf.REQ_SHUNTS))
+            else:
+                values.update({"shunts_active": [], "shunts_count": 0})
             values.update(await self._safe(elm, leaf.REQ_AMBIENT))
             for req in leaf.REQ_TYRES:
                 values.update(await self._safe(elm, req))
