@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 from typing import Any
@@ -19,6 +19,11 @@ from homeassistant.util import dt as dt_util
 
 from . import health, leaf, tracker
 from .const import (
+    AFTERRUN_AWAKE_CURRENT,
+    AFTERRUN_DELAY,
+    AFTERRUN_WINDOW,
+    CONF_GATE_CURRENT_ENTITY,
+    DEFAULT_GATE_CURRENT_ENTITY,
     CONF_ADDRESS,
     CONF_GATE_EXTRA_ENTITY,
     CONF_GATE_VOLTAGE_ENTITY,
@@ -91,6 +96,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._esp_timer: CALLBACK_TYPE | None = None
         self._esp_scan: tuple[int, dict[str, Any]] | None = None
         self._scan_requested = False
+        self._afterrun_until: datetime | None = None  # window for one read-out after switch-off
+        self._afterrun_done = False
+        self._afterrun = False  # current session is such an after-run read-out
+        self._was_open = False
 
     # ---------------------------------------------------------------- options
     def _opt(self, key: str, default: Any) -> Any:
@@ -134,6 +143,38 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           DEFAULT_GATE_VOLTAGE_OFF if keep else DEFAULT_GATE_VOLTAGE_ON)
         return v >= float(limit)
 
+    @property
+    def current_entity(self) -> str:
+        return self._opt(CONF_GATE_CURRENT_ENTITY, DEFAULT_GATE_CURRENT_ENTITY)
+
+    def _awake_by_current(self) -> bool:
+        st = self.hass.states.get(self.current_entity)
+        if st is None or st.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return False
+        try:
+            return float(st.state) <= AFTERRUN_AWAKE_CURRENT
+        except ValueError:
+            return False
+
+    def _start_afterrun(self, reason: str) -> None:
+        self._afterrun_until = dt_util.utcnow() + timedelta(seconds=AFTERRUN_WINDOW)
+        recent = self.last_success is not None and (
+            dt_util.utcnow() - self.last_success
+        ).total_seconds() < 120
+        self._afterrun_done = recent  # just read anyway -> no extra read-out
+        _LOGGER.debug("Nachlauf-Fenster %s s (%s)", AFTERRUN_WINDOW, reason)
+
+    def afterrun_open(self) -> bool:
+        """Car just switched off / just arrived and is still awake on its own."""
+        return (
+            self._afterrun_until is not None
+            and dt_util.utcnow() < self._afterrun_until
+            and self._awake_by_current()
+        )
+
+    def _may_talk(self) -> bool:
+        return self.gate_open(keep=True) or (self._afterrun and self.afterrun_open())
+
     # -------------------------------------------------------------- lifecycle
     async def async_start(self) -> None:
         stored = await self._store.async_load() or {}
@@ -147,7 +188,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.data = dict(last)
         self._merge(self._tracking_values())
         self._merge(self._scan_values())
-        entities = [self.voltage_entity] + ([self.extra_entity] if self.extra_entity else [])
+        entities = [self.voltage_entity, self.current_entity] + (
+            [self.extra_entity] if self.extra_entity else []
+        )
         self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
         self._unsubs.append(self.hass.bus.async_listen(ESP_EVENT, self._on_esp_record))
         self._evaluate()
@@ -163,12 +206,22 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._stop_session()
 
     @callback
-    def _on_gate_change(self, _event: Event[EventStateChangedData]) -> None:
+    def _on_gate_change(self, event: Event[EventStateChangedData]) -> None:
+        if event.data["entity_id"] == self.voltage_entity:
+            old = event.data.get("old_state")
+            if old is None or old.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                new = event.data.get("new_state")
+                if new is not None and new.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                    self._start_afterrun("Fahrzeug wieder in Reichweite")  # arrived home
         self._evaluate()
 
     @callback
     def _evaluate(self) -> None:
         running = self._task is not None and not self._task.done()
+        is_open = self.gate_open(keep=True)
+        if self._was_open and not is_open:
+            self._start_afterrun("Fahrzeug ausgeschaltet")
+        self._was_open = is_open
         if running:
             return  # the session loop checks the gate itself
         if self._locked:
@@ -184,6 +237,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     self._set_status(STATUS_WAITING)
                 self._start_timer = async_call_later(self.hass, delay, self._delayed_start)
+        elif not self._afterrun_done and self.afterrun_open():
+            if self._start_timer is None:
+                self._set_status(STATUS_WAITING)
+                self._start_timer = async_call_later(self.hass, AFTERRUN_DELAY, self._delayed_start)
         else:
             self._cancel_timer()
             if self.status != STATUS_ERROR:
@@ -192,7 +249,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def _delayed_start(self, _now: datetime) -> None:
         self._start_timer = None
-        if self.gate_open() and not self._locked:
+        self._afterrun = False
+        if not self.gate_open() and not self._afterrun_done and self.afterrun_open():
+            self._afterrun = True  # one read-out right after switch-off, then stop
+        if self._afterrun or (self.gate_open() and not self._locked):
             self._task = self.config_entry.async_create_background_task(
                 self.hass, self._session(), f"{DOMAIN}_session"
             )
@@ -270,10 +330,13 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._set_status(STATUS_ACTIVE)
             interval = int(self._opt(CONF_INTERVAL, DEFAULT_INTERVAL))
 
-            while self.gate_open(keep=True):
+            while self._may_talk():
                 try:
                     await self._cycle(elm, cycle)
                 except _GateClosed:
+                    break
+                if self._afterrun:
+                    self._afterrun_done = True
                     break
                 if self._locked:
                     break
@@ -281,7 +344,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._refresh_now.clear()
                 # sleep in small steps so we react quickly when the car goes to sleep
                 for _ in range(interval):
-                    if self._refresh_now.is_set() or not self.gate_open(keep=True):
+                    if self._refresh_now.is_set() or not self._may_talk():
                         break
                     await asyncio.sleep(1)
         except asyncio.CancelledError:
@@ -292,6 +355,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._set_status(STATUS_ERROR)
         finally:
             self.connected = False
+            if self._afterrun:
+                self._afterrun_done = True  # also after an error: only one attempt
+                self._afterrun = False
             if elm is not None:
                 await elm.disconnect()
             self._handle_events(self.tracker.session_ended(dt_util.now()))
@@ -303,7 +369,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.loop.call_soon(self._evaluate)
 
     async def _safe(self, elm: ElmBle, req: leaf.LeafRequest) -> dict[str, Any]:
-        if not self.gate_open(keep=True):
+        if not self._may_talk():
             raise _GateClosed
         try:
             return await elm.request(req)
@@ -327,7 +393,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         values.update(state)
         car_on = state.get("power_on")
         charging = state.get("charge_mode") not in (None, "keine", "unbekannt")
-        if car_on is False and not charging:
+        if car_on is False and not charging and not self._afterrun:
             _LOGGER.info("Leaf meldet 'aus' und lädt nicht – Verbindung beendet bis zum nächsten Aufwachen")
             self._locked = True
             self._merge(values)

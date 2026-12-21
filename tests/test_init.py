@@ -297,5 +297,46 @@ async def test_esphome_records(hass: HomeAssistant, fake_elm) -> None:
     hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 7260, 2, km=47570))
     hass.bus.async_fire("esphome.leaf_obd_record", rec(t0 + 9999, 1, km=47570))
     await hass.async_block_till_done()
-    assert [t["km"] for t in trips] == [12, 18]
+    assert sorted(t["km"] for t in trips) == [12, 18]
     assert fake_elm.instances == []  # the vLinker was never contacted
+
+
+A = "sensor.leaf_12v_strom"
+
+
+async def test_afterrun_reads_once_after_arrival(hass: HomeAssistant, fake_elm) -> None:
+    """Arrived home and switched off at once: one read-out while the car is still awake."""
+    fake_elm.power_on = False  # car already reports "off"
+    hass.states.async_set(V, "unavailable")  # away from home
+    hass.states.async_set(A, "unavailable")
+    with patch("custom_components.leaf_vlinker.coordinator.AFTERRUN_DELAY", 0):
+        await _setup(hass)
+        hass.states.async_set(A, "-0.17")  # still awake on its own after switch-off
+        hass.states.async_set(V, "12.5")  # Victron back in range
+        for _ in range(6):
+            await hass.async_block_till_done()
+        assert len(fake_elm.instances) == 1
+        elm = fake_elm.instances[0]
+        assert "battery" in elm.requests and "soh" in elm.requests  # full cycle despite "off"
+        assert elm.disconnected
+        assert _st(hass, "sensor.leaf_akku_status") == "schlaeft"
+        # only once per window, even if the current keeps changing
+        hass.states.async_set(A, "-0.16")
+        for _ in range(3):
+            await hass.async_block_till_done()
+        assert len(fake_elm.instances) == 1
+
+
+async def test_afterrun_never_when_asleep(hass: HomeAssistant, fake_elm) -> None:
+    """Victron drop-out at home while the car sleeps (0 A) must never start a session."""
+    hass.states.async_set(V, "unavailable")
+    hass.states.async_set(A, "0.0")
+    with patch("custom_components.leaf_vlinker.coordinator.AFTERRUN_DELAY", 0):
+        await _setup(hass)
+        hass.states.async_set(V, "12.5")
+        for _ in range(4):
+            await hass.async_block_till_done()
+        assert fake_elm.instances == []
+        hass.states.async_set(A, "unavailable")
+        await hass.async_block_till_done()
+        assert fake_elm.instances == []

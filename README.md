@@ -65,6 +65,13 @@ Zusätzliche Live-Werte aus der VCM: Fahrstufe, Geschwindigkeit, Motorleistung,
 Drehzahl, Nebenverbraucher, Klimaleistung, PTC-Heizung/Kompressor geschätzt,
 12-V-Spannung, Klima an, Heckscheibenheizung, Eco, e-Pedal.
 
+## Nachlauf nach dem Abstellen (ab 0.4.1)
+
+Wer zu Hause ankommt und das Auto sofort ausschaltet, verpasst das Fenster über 13,2 V. Deshalb wird nach dem Abstellen
+(oder wenn das Fahrzeug wieder in Bluetooth-Reichweite kommt) **5 Minuten lang einmal** komplett ausgelesen, aber nur,
+solange der 12-V-Strom (`sensor.leaf_12v_strom`, Option `gate_current_entity`) zeigt, dass der Leaf von selbst noch wach ist
+(≤ −0,1 A). Ein schlafender Leaf (0 A) wird nie angesprochen. Lag die letzte Abfrage weniger als 2 Minuten zurück, entfällt der Nachlauf.
+
 ## ESP32-Logger statt vLinker (ab 0.4.0)
 
 `esphome/leaf-obd.yaml` + Komponente `esphome/components/leaf_obd`: ein LilyGO

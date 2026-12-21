@@ -13,10 +13,17 @@ CONF_START_DELAY = "start_delay"
 CONF_INTERVAL = "interval"
 CONF_NOMINAL_VOLTAGE = "nominal_voltage"
 CONF_NEW_AH = "new_ah"
+CONF_GATE_CURRENT_ENTITY = "gate_current_entity"
 
 DEFAULT_GATE_VOLTAGE_ENTITY = "sensor.leaf_12v_spannung"
 DEFAULT_GATE_VOLTAGE_ON = 13.2
 DEFAULT_GATE_VOLTAGE_OFF = 12.9
+# after switch-off / arrival: one more read-out within this window, only while the
+# 12 V current shows the car is still awake on its own (never wakes a sleeping car)
+DEFAULT_GATE_CURRENT_ENTITY = "sensor.leaf_12v_strom"
+AFTERRUN_WINDOW = 300  # s
+AFTERRUN_AWAKE_CURRENT = -0.1  # A; a sleeping Leaf draws < 0.1 A (shunt shows 0.0)
+AFTERRUN_DELAY = 10  # s
 DEFAULT_START_DELAY = 30  # s after the car woke up
 DEFAULT_INTERVAL = 60  # s between battery reads while awake
 DEFAULT_NOMINAL_VOLTAGE = 360.0  # 96s NMC pack, used for kWh estimates
