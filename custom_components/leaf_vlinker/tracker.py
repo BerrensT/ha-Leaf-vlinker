@@ -97,8 +97,8 @@ class Tracker:
         if start.get("km") is not None and end.get("km") is not None:
             km = end["km"] - start["km"]
         kwh = round(start["kwh"] - end["kwh"], 2)
-        if (km is None or km < 1) and abs(kwh) < 0.2:
-            return []  # just switched on / parked, no real trip
+        if (km is not None and km < 1) or (km is None and abs(kwh) < 0.2):
+            return []  # switched on while parked (e.g. pre-heating): not a trip
         data = {
             "start": start["zeit"],
             "ende": end["zeit"],

@@ -64,3 +64,16 @@ def test_odo_tyres_ambient():
     assert leaf.decode_reply(leaf.REQ_ODO, frames_for(b"\x62\x0e\x01\x00\xb9\xb4", "763")) == {"odometer": 47540}
     assert leaf.decode_reply(leaf.REQ_TYRES[0], frames_for(b"\x62\x0e\x26\x8c", "763")) == {"tyre_fl": 2.41}
     assert leaf.decode_reply(leaf.REQ_AMBIENT, frames_for(b"\x62\x11\x5d\x64", "79A")) == {"ambient_temp": 10.0}
+
+
+def test_parked_with_car_on_is_no_trip() -> None:
+    from datetime import datetime, timedelta
+
+    from custom_components.leaf_vlinker.tracker import Tracker
+
+    t = Tracker()
+    t0 = datetime(2026, 12, 21, 5, 32)
+    base = {"soc": 62.6, "energy_kwh": 23.2, "odometer": 47540, "hv_power": 1.0, "charge_mode": "keine", "power_on": True}
+    t.update(base, t0)
+    t.update({**base, "soc": 62.0, "energy_kwh": 22.96}, t0 + timedelta(minutes=3))
+    assert t.session_ended(t0 + timedelta(minutes=4)) == []
