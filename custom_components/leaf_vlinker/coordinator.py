@@ -188,7 +188,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.r_estimates = stored.get("r_estimates", [])
         self.tracker = tracker.Tracker(stored.get("tracker"))
         self.cell_stats = stored.get("cell_stats")
-        self.scan = stored.get("scan")
+        self.scan = leaf.clean_scan(stored.get("scan"))
         self.broadcasts = stored.get("broadcasts", {})
         last = stored.get("last", {})
         if last:

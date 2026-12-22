@@ -164,7 +164,7 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _tyre("tyre_rr"),
     # ---- fault codes
     _d("dtc_count", state_class=M, icon="mdi:car-wrench",
-       attrs=lambda d: {"fehlercodes": d.get("dtc_codes"), "steuergeraete": d.get("dtc_units"),
+       attrs=lambda d: {"fehlercodes": (d.get("dtc_codes") or [])[:60] if d.get("dtc_codes") is not None else None, "steuergeraete": d.get("dtc_units"),
                         "ausgelesen": d.get("dtc_scan_time"), "kennungen": d.get("ecu_ident")}),
     # ---- diagnosis / technical
     _d("soh_calc", native_unit_of_measurement=PERCENTAGE, state_class=M, suggested_display_precision=1, icon="mdi:battery-heart-variant", entity_category=DIAG),

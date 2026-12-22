@@ -594,6 +594,10 @@ def dtc_code(hi: int, lo: int) -> str:
     return f"{'PCBU'[hi >> 6]}{(hi >> 4) & 0x3}{hi & 0xF:X}{lo >> 4:X}{lo & 0xF:X}"
 
 
+# testFailed, ...ThisOperationCycle, pending, confirmed, ...SinceLastClear, warning lamp
+UDS_FAULT_BITS = 0x01 | 0x02 | 0x04 | 0x08 | 0x20 | 0x80
+
+
 def _dtc_entry(code: str, status: int, ftb: int | None = None, unit: str | None = None) -> dict[str, Any]:
     entry: dict[str, Any] = {"code": code if ftb is None else f"{code}-{ftb:02X}", "status": f"{status:02X}"}
     if code in DTC_TEXT:
@@ -612,7 +616,9 @@ def decode_dtc_uds(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for i in range(1, len(p) - 3, 4):
         hi, lo, ftb, status = p[i], p[i + 1], p[i + 2], p[i + 3]
-        if (hi, lo, ftb) == (0, 0, 0) or status == 0:
+        # Only bits that mean "failed" count. 0x10/0x40 alone = "not tested yet"
+        # (e.g. the navi lists ~700 such entries) – that is no fault.
+        if (hi, lo, ftb) == (0, 0, 0) or not status & UDS_FAULT_BITS:
             continue
         entry = _dtc_entry(dtc_code(hi, lo), status, ftb, unit)
         entry["aktiv"] = bool(status & 0x01)  # testFailed
@@ -634,6 +640,32 @@ def decode_dtc_kwp(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
         entry["aktiv"] = (status & 0x60) == 0x60
         out.append(entry)
     return out
+
+
+def is_fault(entry: dict[str, Any]) -> bool:
+    """False for UDS entries that are only "not tested yet" (stored by older versions)."""
+    if "bestaetigt" not in entry:  # KWP2000 entry
+        return True
+    try:
+        return bool(int(entry.get("status", "0"), 16) & UDS_FAULT_BITS)
+    except (TypeError, ValueError):
+        return True
+
+
+def clean_scan(scan: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Drop "not tested" pseudo codes from a stored full read-out."""
+    if not scan:
+        return scan
+    scan = dict(scan)
+    scan["codes"] = [c for c in scan.get("codes", []) if is_fault(c)]
+    units = {}
+    for key, unit in (scan.get("steuergeraete") or {}).items():
+        unit = dict(unit)
+        if "fehler" in unit:
+            unit["fehler"] = [f for f in unit["fehler"] if is_fault(f)]
+        units[key] = unit
+    scan["steuergeraete"] = units
+    return scan
 
 
 def payload_from_lines(lines: list[str], rx: str) -> bytes:

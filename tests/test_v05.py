@@ -187,3 +187,26 @@ def test_derived_values():
     warn, info = derived.insulation_check([{"iso": 900}] * 6, 400)
     assert warn is True and info["median"] == 900
     assert derived.insulation_check([{"iso": 900}] * 3, 400)[0] is None
+
+
+def test_uds_not_tested_entries_are_no_faults():
+    # 59 02 FF | U1000-00 st 08 | B130B-13 st 10 (not tested) | U1300-01 st 28 | B1311-1C st 50
+    p = bytes.fromhex("FF" "D0000008" "930B1310" "D3000128" "93111C50")
+    codes = leaf.decode_dtc_uds(p, "vcm")
+    assert [c["code"] for c in codes] == ["U1000-00", "U1300-01"]
+
+
+def test_clean_scan_drops_stored_pseudo_codes():
+    scan = {
+        "zeit": "2026-12-22T05:35:22+01:00",
+        "codes": [
+            {"steuergeraet": "LBC", "code": "U1000-00", "status": "08", "bestaetigt": True},
+            {"steuergeraet": "Navi", "code": "B130B-13", "status": "10", "bestaetigt": False},
+            {"steuergeraet": "X", "code": "P0AA6", "status": "60"},  # KWP entry stays
+        ],
+        "steuergeraete": {"av": {"name": "Navi", "antwort": True, "fehler": [{"code": "B130B-13", "status": "10", "bestaetigt": False}]}},
+    }
+    out = leaf.clean_scan(scan)
+    assert [c["code"] for c in out["codes"]] == ["U1000-00", "P0AA6"]
+    assert out["steuergeraete"]["av"]["fehler"] == []
+    assert len(scan["codes"]) == 3  # input untouched
