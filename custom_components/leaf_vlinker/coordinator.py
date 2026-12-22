@@ -437,6 +437,11 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             values.update(await self._safe(elm, leaf.REQ_OBC))
         else:
             values["obc_power"] = 0
+        if (car_on or charging) and not self._afterrun:  # the dash reads placeholders when off
+            # every cycle: the range reads 0 for a while after switching on
+            values.update(await self._safe(elm, leaf.REQ_RANGE))
+            if heavy:
+                values.update(await self._safe(elm, leaf.REQ_DASH_SOC))
         if heavy:
             values.update(await self._safe(elm, leaf.REQ_CELLS))
             values.update(await self._safe(elm, leaf.REQ_TEMPS))
@@ -449,9 +454,6 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 values.update(await self._safe(elm, req))
             for req in leaf.REQ_TYRES:
                 values.update(await self._safe(elm, req))
-            if (car_on or charging) and not self._afterrun:  # the dash reads placeholders when off
-                for req in leaf.REQ_METER:
-                    values.update(await self._safe(elm, req))
             if car_on:  # these units only answer in READY
                 values.update(await self._group(elm, leaf.REQ_DRIVE))
         if cycle % RARE_EVERY == 0:
