@@ -25,6 +25,10 @@ from .const import (
     DEFAULT_ESP_MOVING_ENTITY,
     DEFAULT_ESP_STATUS_ENTITY,
     CONF_WALLBOX_POWER_ENTITY,
+    CONF_PRICE_AWAY_ENTITY,
+    CONF_PRICE_HOME_ENTITY,
+    DEFAULT_PRICE_AWAY_ENTITY,
+    DEFAULT_PRICE_HOME_ENTITY,
     DEFAULT_WALLBOX_ENERGY_ENTITY,
     DEFAULT_WALLBOX_POWER_ENTITY,
     AFTERRUN_AWAKE_CURRENT,
@@ -110,6 +114,12 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cell_stats_at: datetime | None = None
         self.scan: dict[str, Any] | None = None
         self.source = "ble"
+        self.esp_via: str | None = None  # "wlan" (ESPHome API at home) or "hotspot" (webhook on the road)
+        self.esp_live_at: datetime | None = None  # last record that came in over the hotspot
+        self.esp_person: str | None = None  # person entity of the hotspot's owner (from the webhook automation)
+        self._esp_seen: list[tuple[Any, ...]] = []  # (sequence, cycle, time) of the last records (drops repeats)
+        self._esp_f: list[float] | None = None  # last driving-style counters of the ESP
+        self.at_home: bool | None = None  # set by the "Zu Hause" tracker entity
         self._esp_last: tuple[datetime, int] | None = None
         self._esp_timer: CALLBACK_TYPE | None = None
         self._esp_scan: tuple[int, dict[str, Any]] | None = None
@@ -231,6 +241,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.dc_curve = stored.get("dc_curve")
         self.load_stats = stored.get("load_stats")
         self.rest_cells = stored.get("rest_cells")
+        self._esp_f = stored.get("esp_f")
         self.scan = leaf.clean_scan(stored.get("scan"))
         self.broadcasts = stored.get("broadcasts", {})
         last = stored.get("last", {})
@@ -528,8 +539,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.last_error = None
             if live:
                 values.update(self._wallbox())
+                values.update(self._prices())
             else:
-                values.update({"wallbox_kwh": None, "wallbox_kw": None})
+                values.update({"wallbox_kwh": None, "wallbox_kw": None, "price_home": None, "price_away": None,
+                               "at_home": None})
         self._merge(values)
         if values.get("cells_mv"):
             self._update_cell_stats(values["cells_mv"], now)
@@ -561,6 +574,20 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "wallbox_kwh": self._entity_number(self._opt(CONF_WALLBOX_ENERGY_ENTITY, DEFAULT_WALLBOX_ENERGY_ENTITY)),
             "wallbox_kw": self._entity_number(self._opt(CONF_WALLBOX_POWER_ENTITY, DEFAULT_WALLBOX_POWER_ENTITY), unit_w=True),
+        }
+
+    def _price(self, entity_id: str | None) -> float | None:
+        val = self._entity_number(entity_id)
+        st = self.hass.states.get(entity_id) if entity_id else None
+        if val is not None and st is not None and "ct" in str(st.attributes.get("unit_of_measurement", "")):
+            val /= 100.0
+        return val if val is None or 0 <= val < 5 else None
+
+    def _prices(self) -> dict[str, Any]:
+        return {
+            "price_home": self._price(self._opt(CONF_PRICE_HOME_ENTITY, DEFAULT_PRICE_HOME_ENTITY)),
+            "price_away": self._price(self._opt(CONF_PRICE_AWAY_ENTITY, DEFAULT_PRICE_AWAY_ENTITY)),
+            "at_home": self.at_home,
         }
 
     def _derived(self, now: datetime, live: bool) -> dict[str, Any]:
@@ -598,6 +625,15 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (ValueError, TypeError, AttributeError) as err:
             _LOGGER.warning("ESP-Datensatz unlesbar: %s", err)
             return
+        key = (rec.get("s"), rec.get("c"), rec.get("t"))
+        if isinstance(key[0], int):
+            if key in self._esp_seen:
+                return  # the same record a second time (e.g. a hotspot upload whose reply got lost)
+            self._esp_seen = (self._esp_seen + [key])[-200:]
+        self.esp_via = "hotspot" if event.data.get("quelle") == "hotspot" else "wlan"
+        if self.esp_via == "hotspot":
+            self.esp_live_at = dt_util.now()
+            self.esp_person = event.data.get("person") or None  # whose phone the hotspot is
         ts = rec.get("t") or 0
         now = dt_util.as_local(dt_util.utc_from_timestamp(ts)) if ts > 1_600_000_000 else dt_util.now()
         cycle = rec.get("c") or 0
@@ -615,6 +651,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._merge_broadcasts(rec["b"], now)
         if values:
             self._process(values, now)
+        if isinstance(rec.get("f"), list):
+            self._esp_style(rec["f"])
+        if event.data.get("fahrer"):
+            self.tracker.set_driver(str(event.data["fahrer"]))
         if units is not None:
             # a long read-out may be split over several records of the same cycle
             if self._esp_scan is not None and self._esp_scan[0] == cycle:
@@ -623,6 +663,26 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             vin = {"vin": values["vin"]} if "vin" in values else {}
             self._finish_scan(units, vin, now)
         self._arm_esp_timeout()
+
+    def _esp_style(self, f: list[Any]) -> None:
+        """Driving-style counters of the ESP: [Wh out, Wh regen, accelerations, regen brakings, kW max, regen kW max].
+
+        The first four count up since the ESP started (it restarts with every power-on), the
+        peaks cover the time since its previous record.
+        """
+        try:
+            cur = [float(x) for x in f[:6]]
+        except (TypeError, ValueError):
+            return
+        if len(cur) < 6:
+            return
+        prev, self._esp_f = self._esp_f, cur
+        if prev is None or len(prev) < 4 or any(c < p for c, p in zip(cur[:4], prev[:4], strict=False)):
+            prev = [0.0, 0.0, 0.0, 0.0]  # ESP restarted: its counters began at zero
+        keys = ("st_out", "st_regen", "st_acc", "st_brake")
+        delta = {k: cur[i] - prev[i] for i, k in enumerate(keys)}
+        delta.update(st_kw_max=cur[4], st_regen_kw_max=cur[5])
+        self.tracker.add_style(delta)
 
     def _on_load_record(self, replies: dict[str, str], now: datetime) -> None:
         """Cells read right after the ESP saw a high discharge current (k = "last").
@@ -779,6 +839,11 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "suspicious_cells_count": len(sus) if self.cell_stats and self.cell_stats.get("n", 0) >= 10 else None,
             "cell_stats_samples": (self.cell_stats or {}).get("n"),
             "trip_active": self.tracker.trip is not None,
+            "driving_style": trip.get("fahrstil"),
+            "trip_cost": trip.get("kosten_eur"),
+            "cost_month": self.tracker.month_costs(dt_util.now()),
+            "cost_months": dict(sorted((self.tracker.costs.get("monate") or {}).items())[-12:]) or None,
+            "energy_price": self.tracker.energy_price(),
             "charge_active": self.tracker.charge is not None,
             **self._insight_values(),
         }
@@ -803,6 +868,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "load_weak_cells": weak,
             "load_weak_cells_count": len(weak) if load.get("n", 0) >= insights.LOAD_MIN_CAPTURES else None,
             "load_captures": load.get("n"),
+            "dc_forecast": insights.dc_forecast(self.dc_charges, self.data.get("temp_max") or self.data.get("temp_avg")),
+            "battery_lifetime": insights.lifetime_forecast(
+                self.data.get("soh_best"), self.data.get("odometer"), derived.trend_per_10k_km(self.history),
+                self.history, self.data.get("qc_count"), self.data.get("l1l2_count")),
         }
 
     def _session_end(self, now: datetime) -> None:
@@ -838,7 +907,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         skip = ("power_on", "last_trip", "last_charge", "dtc_codes", "dtc_units", "ecu_ident",
                 "charge_full_at", "charge_full_attrs", "charge_efficiency", "wallbox_kw", "wallbox_kwh",
                 "capacity_measurements", "consumption_samples", "tyre_check", "consumption_stats", "dc_charges",
-                "dc_curve", "load_last", "load_history", "load_weak_cells")
+                "dc_curve", "load_last", "load_history", "load_weak_cells", "cost_month", "cost_months",
+                "dc_forecast", "battery_lifetime", "price_home", "price_away", "at_home")
         keep = {k: v for k, v in self.data.items() if k not in skip}
         self._store.async_delay_save(
             lambda: {
@@ -857,6 +927,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "dc_curve": self.dc_curve,
                 "load_stats": self.load_stats,
                 "rest_cells": self.rest_cells,
+                "esp_f": self._esp_f,
             },
             30,
         )

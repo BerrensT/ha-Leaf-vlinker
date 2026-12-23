@@ -146,6 +146,10 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
        attrs=lambda d: {"fahrt": d.get("last_trip")}),
     _d("trip_kwh", native_unit_of_measurement=KWH, device_class=SensorDeviceClass.ENERGY, suggested_display_precision=2),
     _d("trip_kwh_100km", native_unit_of_measurement="kWh/100km", state_class=M, suggested_display_precision=1, icon="mdi:speedometer"),
+    _d("driving_style", device_class=SensorDeviceClass.ENUM, options=["sanft", "normal", "sportlich"], icon="mdi:steering",
+       attrs=lambda d: {k: (d.get("last_trip") or {}).get(k) for k in (
+           "rekuperation_prozent", "beschleunigungen_stark", "beschleunigungen_je_10km", "bremsungen_stark",
+           "max_kw", "max_rekuperation_kw", "km", "kwh_100km", "start", "ende")}),
     _d("gear", device_class=SensorDeviceClass.ENUM, options=["parken", "rueckwaerts", "neutral", "fahren", "eco", "unbekannt"], icon="mdi:car-shift-pattern"),
     _d("speed", native_unit_of_measurement="km/h", device_class=SensorDeviceClass.SPEED, state_class=M, suggested_display_precision=0,
        attrs=lambda d: {"rad_vl": d.get("wheel_fl"), "rad_vr": d.get("wheel_fr"), "rad_hl": d.get("wheel_rl"), "rad_hr": d.get("wheel_rr")}),
@@ -171,6 +175,17 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _d("dc_charges_count", state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:ev-station",
        attrs=lambda d: {"letzte": (d.get("dc_charges") or [None])[-1], "liste": d.get("dc_charges"),
                         "kurve_letzte": d.get("dc_curve"), "kurve_spalten": ["minute", "soc", "kw", "temp"] if d.get("dc_curve") else None}),
+    _d("dc_forecast_kw", native_unit_of_measurement=UnitOfPower.KILO_WATT, device_class=SensorDeviceClass.POWER, state_class=M,
+       icon="mdi:ev-station", value_fn=lambda d: (d.get("dc_forecast") or {}).get("kw"), attrs=lambda d: d.get("dc_forecast") or {}),
+    _d("trip_cost", native_unit_of_measurement="EUR", device_class=SensorDeviceClass.MONETARY, suggested_display_precision=2,
+       icon="mdi:cash", attrs=lambda d: {"kosten_100km": (d.get("last_trip") or {}).get("kosten_100km"),
+                                          "preis_kwh_im_akku": d.get("energy_price"),
+                                          "fahrer": (d.get("last_trip") or {}).get("fahrer")}),
+    _d("cost_month", native_unit_of_measurement="EUR", device_class=SensorDeviceClass.MONETARY, suggested_display_precision=2,
+       icon="mdi:cash-multiple", value_fn=lambda d: (d.get("cost_month") or {}).get("laden_eur"),
+       attrs=lambda d: {**(d.get("cost_month") or {}), "preis_kwh_im_akku": d.get("energy_price"), "monate": d.get("cost_months")}),
+    _d("battery_lifetime", native_unit_of_measurement="km", icon="mdi:battery-clock-outline",
+       value_fn=lambda d: (d.get("battery_lifetime") or {}).get("km_bei_70"), attrs=lambda d: d.get("battery_lifetime") or {}),
     _d("load_spread_mv", native_unit_of_measurement=MV, device_class=SensorDeviceClass.VOLTAGE, state_class=M,
        icon="mdi:battery-arrow-down-outline",
        attrs=lambda d: {**(d.get("load_last") or {}), "verlauf": d.get("load_history"), "messungen": d.get("load_captures")}),
@@ -336,7 +351,9 @@ class LeafStatusSensor(LeafEntity, SensorEntity):
             "zusatz_sensor": c.extra_entity,
             "fahrzeug_generation": c.data.get("generation"),
             "dongle": c.gatt_info.get("elm"),
-            "quelle": "ESPHome-Logger" if c.source == "esp" else "vLinker (Bluetooth)",
+            "quelle": ("ESPHome-Logger über iPhone-Hotspot" if c.esp_via == "hotspot" else "ESPHome-Logger")
+            if c.source == "esp" else "vLinker (Bluetooth)",
+            "zuletzt_live_unterwegs": c.esp_live_at.isoformat(timespec="seconds") if c.esp_live_at else None,
         }
 
     @callback

@@ -11,6 +11,10 @@ MAX_GAP_S = 180  # energy is only integrated between readings of one session
 SEGMENT_GAP_S = 300  # readings further apart belong to different sessions
 KEEP_SAMPLES = 20
 KEEP_CAPACITY = 10
+KEEP_COST_CHARGES = 10  # charges that make up the price of the energy in the pack
+KEEP_MONTHS = 24
+DC_BILLED_FACTOR = 1 / 0.93  # DC chargers bill about 7 % more than goes into the pack
+AC_BILLED_FACTOR = 1 / 0.88  # AC elsewhere / granny cable: charger losses
 
 
 def _minutes(a: str, b: datetime) -> float:
@@ -35,6 +39,38 @@ def _add(sess: dict[str, Any], key: str, value: float) -> None:
     sess[key] = sess.get(key, 0.0) + value
 
 
+STYLE_LIMITS = (1.0, 3.0)  # hard accelerations per 10 km: below 1 gentle, below 3 normal, else sporty
+
+
+def driving_style(trip: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Driving style of one trip.
+
+    With the ESP logger the pack power is sampled about once a second: ``st_out``/``st_regen``
+    (Wh, sampled), ``st_acc`` (accelerations above 60 kW), ``st_brake`` (regeneration above
+    25 kW) and the peaks. Without it only the regeneration share from the regular readings.
+    """
+    res: dict[str, Any] = {}
+    out, regen = trip.get("st_out", 0.0), trip.get("st_regen", 0.0)
+    if out >= 50:
+        res["rekuperation_prozent"] = round(regen / out * 100)
+    elif (data.get("kwh_antrieb") or 0) >= 0.2:
+        res["rekuperation_prozent"] = round((data.get("kwh_rekuperation") or 0) / data["kwh_antrieb"] * 100)
+    if "st_acc" not in trip:
+        return res
+    acc, km = int(trip["st_acc"]), data.get("km")
+    res["beschleunigungen_stark"] = acc
+    res["bremsungen_stark"] = int(trip.get("st_brake", 0))
+    if trip.get("st_kw_max"):
+        res["max_kw"] = max(data.get("max_kw") or 0.0, trip["st_kw_max"])
+    if trip.get("st_regen_kw_max"):
+        res["max_rekuperation_kw"] = max(data.get("max_rekuperation_kw") or 0.0, trip["st_regen_kw_max"])
+    if km and km >= 2:
+        per = acc / km * 10
+        res["beschleunigungen_je_10km"] = round(per, 1)
+        res["fahrstil"] = "sanft" if per < STYLE_LIMITS[0] else "normal" if per < STYLE_LIMITS[1] else "sportlich"
+    return res
+
+
 class Tracker:
     """Detects trips and charging sessions from successive readings.
 
@@ -52,6 +88,8 @@ class Tracker:
         self.last: dict[str, Any] = state.get("last", {})
         self.samples: list[dict[str, Any]] = state.get("samples", [])  # consumption per distance
         self.capacity: list[dict[str, Any]] = state.get("capacity", [])  # measured kWh per 100 % SOC
+        # costs: last charges [eur, kwh into the pack], months {"2026-12": {...}}, home price as fallback
+        self.costs: dict[str, Any] = state.get("costs") or {"ladungen": [], "monate": {}}
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +100,7 @@ class Tracker:
             "last": self.last,
             "samples": self.samples,
             "capacity": self.capacity,
+            "costs": self.costs,
         }
 
     @staticmethod
@@ -144,9 +183,12 @@ class Tracker:
             curve.append([_minutes(ch["start"]["zeit"], now), d.get("soc"), round(kw, 2), t])
             if len(curve) > MAX_CURVE_POINTS:
                 del curve[1::2]  # thin out, keep shape
+            self._charge_cost_step(ch, d)
         elif self.charge is not None:
             events += self._end_charge(now)
 
+        if d.get("price_home") is not None:
+            self.costs["preis_zuhause"] = d["price_home"]
         # ---- trip
         if driving and self.trip is None:
             self.trip = {"start": self._snap(d, now)}
@@ -195,6 +237,80 @@ class Tracker:
         _add(trip, "e_klima", (d.get("ac_power") or 0) / 1000.0 * h)
         _add(trip, "e_neben", (d.get("aux_power") or 0) / 1000.0 * h)
 
+    @staticmethod
+    def _charge_cost_step(ch: dict[str, Any], d: dict[str, Any]) -> None:
+        """Wallbox energy x the live price at that moment (only live readings carry both)."""
+        wb, price = d.get("wallbox_kwh"), d.get("price_home")
+        if d.get("at_home") is not None:
+            ch["at_home"] = d["at_home"]
+        if price is not None:
+            ch["price_home"] = price
+        if d.get("price_away") is not None:
+            ch["price_away"] = d["price_away"]
+        if wb is None or d.get("at_home") is False:
+            return
+        ch["wb_seen"] = True
+        prev = ch.get("_wbc")
+        ch["_wbc"] = wb
+        if prev is not None and price is not None and 0 <= wb - prev < 30:
+            _add(ch, "eur_home", (wb - prev) * price)
+            _add(ch, "kwh_home", wb - prev)
+
+    @staticmethod
+    def _charge_cost(ch: dict[str, Any], data: dict[str, Any], akku: float) -> tuple[float, str, float] | None:
+        """(cost in EUR, "zu_hause"/"unterwegs", price per billed kWh) of a finished charge."""
+        typ = data.get("typ")
+        if typ != "dc_schnell" and ch.get("kwh_home", 0.0) >= 0.3:
+            price = ch["eur_home"] / ch["kwh_home"]
+            billed = data.get("kwh_wallbox") or ch["kwh_home"]
+            return round(billed * price, 2), "zu_hause", round(price, 4)
+        if typ != "dc_schnell" and ch.get("at_home") and ch.get("price_home") is not None:
+            return round(akku * AC_BILLED_FACTOR * ch["price_home"], 2), "zu_hause", ch["price_home"]
+        price = ch.get("price_away")
+        if price is None:
+            return None
+        if typ == "dc_schnell":
+            return round(akku * DC_BILLED_FACTOR * price, 2), "unterwegs", price
+        if ch.get("wb_seen") or ch.get("at_home") is False:
+            return round(akku * AC_BILLED_FACTOR * price, 2), "unterwegs", price
+        return None
+
+    def _month(self, when: datetime) -> dict[str, Any]:
+        months = self.costs.setdefault("monate", {})
+        key = when.strftime("%Y-%m")
+        if key not in months:
+            months[key] = {"laden_eur": 0.0, "laden_kwh": 0.0, "fahrten_eur": 0.0, "km": 0.0, "fahrten": 0}
+            for old in sorted(months)[:-KEEP_MONTHS]:
+                del months[old]
+        return months[key]
+
+    def energy_price(self) -> float | None:
+        """EUR per kWh in the pack: last charges, else the home price plus charger losses."""
+        charges = self.costs.get("ladungen") or []
+        kwh = sum(c[1] for c in charges)
+        if kwh >= 1:
+            return round(sum(c[0] for c in charges) / kwh, 4)
+        home = self.costs.get("preis_zuhause")
+        return round(home * AC_BILLED_FACTOR, 4) if home else None
+
+    def month_costs(self, when: datetime) -> dict[str, Any]:
+        return dict(self.costs.get("monate", {}).get(when.strftime("%Y-%m")) or {
+            "laden_eur": 0.0, "laden_kwh": 0.0, "fahrten_eur": 0.0, "km": 0.0, "fahrten": 0})
+
+    def set_driver(self, name: str) -> None:
+        if self.trip is not None and name:
+            self.trip["fahrer"] = name
+
+    def add_style(self, delta: dict[str, float]) -> None:
+        """Counters of the ESP logger since its last record (see ``driving_style``)."""
+        if self.trip is None:
+            return
+        for key, value in delta.items():
+            if key.endswith("_max"):
+                self.trip[key] = round(max(self.trip.get(key, 0.0), value), 1)
+            else:
+                _add(self.trip, key, value)
+
     def session_ended(self, now: datetime) -> list[tuple[str, dict[str, Any]]]:
         """The car went to sleep / connection closed: close open trip or charge."""
         events: list[tuple[str, dict[str, Any]]] = []
@@ -240,12 +356,24 @@ class Tracker:
                 min_spannung=trip.get("min_v"),
                 erfasst_prozent=round(min(100.0, trip["sek"] / max(1.0, data["dauer_min"] * 60) * 100)),
             )
-        if trip.get("t_n"):
-            data["temp_aussen"] = round(trip["t_sum"] / trip["t_n"], 1)
             if data["erfasst_prozent"] >= 80 and start["soc"] is not None and end["soc"] is not None:
                 cap = self._add_capacity(ende, net, start["soc"] - end["soc"], "fahrt")
                 if cap:
                     data["kapazitaet_gemessen_kwh"] = cap
+        if trip.get("t_n"):
+            data["temp_aussen"] = round(trip["t_sum"] / trip["t_n"], 1)
+        data.update(driving_style(trip, data))
+        if trip.get("fahrer"):
+            data["fahrer"] = trip["fahrer"]
+        price = self.energy_price()
+        if price is not None and kwh > 0:
+            data["kosten_eur"] = round(kwh * price, 2)
+            if km and km >= 1:
+                data["kosten_100km"] = round(data["kosten_eur"] / km * 100, 2)
+            month = self._month(ende)
+            month["fahrten_eur"] = round(month["fahrten_eur"] + data["kosten_eur"], 2)
+            month["km"] = round(month["km"] + (km or 0), 1)
+            month["fahrten"] += 1
         if km:
             self._add_sample(ende, km, kwh, "fahrt")
         self.last_trip = data
@@ -290,6 +418,13 @@ class Tracker:
                     data["kwh_wallbox"] = round(wb, 2)
                     data["verlust_prozent"] = round(max(0.0, loss), 1)
                     data["verlust_kwh"] = round(max(0.0, wb - akku), 2)
+        cost = self._charge_cost(ch, data, akku)
+        if cost is not None:
+            data["kosten_eur"], data["kosten_art"], data["preis_kwh"] = cost
+            self.costs["ladungen"] = (self.costs.get("ladungen", []) + [[cost[0], akku]])[-KEEP_COST_CHARGES:]
+            month = self._month(ende)
+            month["laden_eur"] = round(month["laden_eur"] + cost[0], 2)
+            month["laden_kwh"] = round(month["laden_kwh"] + akku, 2)
         self.last_charge = {**data, "kurve": ch["kurve"]}
         return [("ladung", data)]
 

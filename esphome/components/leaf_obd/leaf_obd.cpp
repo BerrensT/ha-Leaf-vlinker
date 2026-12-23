@@ -30,6 +30,14 @@
 #include <sdmmc_cmd.h>
 #endif
 
+#ifdef USE_LEAF_OBD_UPLOAD
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+#endif
+
 namespace esphome {
 namespace leaf_obd {
 
@@ -41,6 +49,16 @@ static constexpr uint32_t WATCH_EVERY_MS = 1000;   // pack current while the car
 static constexpr uint32_t CAPTURE_GAP_MS = 60000;  // at most one load capture per minute
 static constexpr float MOVING_AMPS = 30.0f;  // discharge above this = motor running (heating alone stays below)
 static constexpr uint32_t MOVING_HOLD_MS = 60000;
+// driving style (pack power, positive = into the pack)
+static constexpr float HARD_ACCEL_KW = 60.0f;   // discharge above this counts as a hard acceleration
+static constexpr float ACCEL_REARM_KW = 30.0f;  // ... once it dropped below this again
+static constexpr float HARD_REGEN_KW = 25.0f;   // regeneration above this counts as a strong braking
+static constexpr float REGEN_REARM_KW = 10.0f;
+static constexpr uint32_t STYLE_MAX_STEP_MS = 2000;  // longer gaps (cycles in between) count as 2 s
+// hotspot upload
+static constexpr uint8_t UP_IDLE = 0, UP_QUEUED = 1, UP_OK = 2, UP_FAILED = 3;
+static constexpr uint32_t UP_TIMEOUT_MS = 10000;
+static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 120000;
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
 static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
@@ -216,12 +234,17 @@ void LeafObd::dump_config() {
 #ifdef USE_LEAF_OBD_SD
   ESP_LOGCONFIG(TAG, "  Raw CAN log on TF card: %s", this->sd_enabled_ ? "yes" : "no");
 #endif
+#ifdef USE_LEAF_OBD_UPLOAD
+  // the URL holds the webhook id (a secret): never logged
+  ESP_LOGCONFIG(TAG, "  Upload over hotspot: %s", this->upload_url_.empty() ? "no" : "HTTPS webhook");
+#endif
 }
 
 // ------------------------------------------------------------------- loop
 void LeafObd::loop() {
   const uint32_t now = millis();
   this->check_bus_(now);
+  this->upload_poll_();
 #ifdef USE_LEAF_OBD_SD
   if (this->sd_enabled_)
     this->sd_handover_(now);
@@ -324,6 +347,13 @@ void LeafObd::start_cycle_(uint32_t now, bool fast) {
 
 void LeafObd::close_cycle_record_() {
   this->record_ += "}";
+  if (this->st_any_) {
+    // driving style: Wh out / Wh regen / hard accelerations / strong brakings (since boot), peaks (since last record)
+    this->record_ += fmt(",\"f\":[%.0f,%.0f,%u,%u,%.1f,%.1f]", this->st_wh_out_, this->st_wh_regen_,
+                         (unsigned) this->st_acc_, (unsigned) this->st_brake_, this->st_kw_max_, this->st_regen_max_);
+    this->st_kw_max_ = 0;
+    this->st_regen_max_ = 0;
+  }
   if (!this->fast_cycle_ && (this->full_cycles_ - 1) % BROADCAST_EVERY == 0 && !this->seen_.empty()) {
     std::string b = ",\"b\":{";
     bool first = true;
@@ -619,6 +649,12 @@ void LeafObd::finish_request_(bool ok) {
 // car state from the replies of a cycle: decides tyre polling, DC fast cycles and the load watch
 void LeafObd::note_state_(const Request &req) {
   const auto &b = this->rx_buf_;
+  if (req.tx == 0x79B && strcmp(req.hex, "2101") == 0) {
+    float amps, volts;  // the pack reply of a cycle also counts for the driving style
+    if (this->power_on_ && !this->dc_ && pack_iv(b, amps, volts))
+      this->note_power_(amps, volts, millis());
+    return;
+  }
   if (req.tx != 0x797 || !is_reply_to(b, req))
     return;
   if (strcmp(req.hex, "221304") == 0) {
@@ -645,10 +681,39 @@ bool LeafObd::moving() const {
   return this->driving_ || (this->last_draw_ != 0 && millis() - this->last_draw_ < MOVING_HOLD_MS);
 }
 
+void LeafObd::note_power_(float amps, float volts, uint32_t now) {
+  const float kw = amps * volts / 1000.0f;
+  if (this->st_last_ms_ != 0) {
+    const float h = std::min<uint32_t>(now - this->st_last_ms_, STYLE_MAX_STEP_MS) / 3600000.0f;
+    if (kw < 0) {
+      this->st_wh_out_ += -kw * 1000.0f * h;
+    } else {
+      this->st_wh_regen_ += kw * 1000.0f * h;
+    }
+  }
+  this->st_last_ms_ = now;
+  this->st_any_ = true;
+  this->st_kw_max_ = std::max(this->st_kw_max_, -kw);
+  this->st_regen_max_ = std::max(this->st_regen_max_, kw);
+  if (this->st_acc_armed_ && -kw >= HARD_ACCEL_KW) {
+    this->st_acc_++;
+    this->st_acc_armed_ = false;
+  } else if (!this->st_acc_armed_ && -kw < ACCEL_REARM_KW) {
+    this->st_acc_armed_ = true;
+  }
+  if (this->st_brake_armed_ && kw >= HARD_REGEN_KW) {
+    this->st_brake_++;
+    this->st_brake_armed_ = false;
+  } else if (!this->st_brake_armed_ && kw < REGEN_REARM_KW) {
+    this->st_brake_armed_ = true;
+  }
+}
+
 void LeafObd::on_watch_reply_(uint32_t now) {
   float amps, volts;
   if (!pack_iv(this->rx_buf_, amps, volts))
     return;
+  this->note_power_(amps, volts, now);
   if (-amps >= MOVING_AMPS)
     this->last_draw_ = now;  // only the motor draws this much: the car is moving
   if (-amps < this->load_threshold_ || now - this->last_capture_ < CAPTURE_GAP_MS || this->part_ == nullptr)
@@ -765,6 +830,10 @@ bool LeafObd::load_next() {
   // Oldest unpublished record into current_; the YAML sends it as a Home Assistant event.
   if (this->part_ == nullptr)
     return false;
+#ifdef USE_LEAF_OBD_UPLOAD
+  if (this->up_state_.load() != UP_IDLE)
+    return false;  // a hotspot upload of the current record is still running
+#endif
   uint8_t hdr[8];
   for (int guard = 0; guard < 64 && this->pending_ > 0 && this->scan_pos_ != this->head_; guard++) {
     uint32_t off = this->scan_pos_;
@@ -798,6 +867,117 @@ void LeafObd::mark_sent() {
   this->scan_pos_ = this->current_next_;
   this->has_current_ = false;
 }
+
+// ---------------------------------------------------------- hotspot upload
+// On the road the ESP joins the iPhone hotspot. Home Assistant cannot reach it there (the native
+// API only works from HA to the device), so the records go out as HTTPS POSTs to a webhook of
+// Home Assistant (via Nabu Casa). A background task does the network part, so the CAN polling in
+// the main loop never waits for a TLS handshake. A record only counts as sent after HTTP 2xx.
+#ifdef USE_LEAF_OBD_UPLOAD
+static void json_escape_append(std::string &out, const char *s) {
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') {
+      out += '\\';
+      out += *s;
+    } else if ((uint8_t) *s >= 0x20) {
+      out += *s;
+    }
+  }
+}
+
+void LeafObd::upload_step() {
+  if (this->upload_url_.empty() || this->up_state_.load() != UP_IDLE)
+    return;
+  const uint32_t now = millis();
+  if (this->up_backoff_ != 0 && (int32_t) (now - this->up_retry_at_) < 0)
+    return;
+  if (this->up_task_ == nullptr) {
+    // core 0, next to the Wi-Fi stack; the ESPHome main loop runs on core 1
+    if (xTaskCreatePinnedToCore(LeafObd::upload_task_, "leaf_upload", 8192, this, 2, &this->up_task_, 0) != pdPASS) {
+      this->up_task_ = nullptr;
+      ESP_LOGE(TAG, "Upload task could not be started");
+      this->up_backoff_ = UP_BACKOFF_MAX_MS;
+      this->up_retry_at_ = now + this->up_backoff_;
+      return;
+    }
+  }
+  if (!this->load_next())
+    return;
+  // {"w":"<Wi-Fi name>","d":<record>}: the Wi-Fi name tells Home Assistant whose hotspot it is
+  std::string body;
+  body.reserve(this->current_.size() + 64);
+  body += "{\"w\":\"";
+#ifdef USE_WIFI
+  if (wifi::global_wifi_component != nullptr) {
+    char ssid[wifi::SSID_BUFFER_SIZE];
+    json_escape_append(body, wifi::global_wifi_component->wifi_ssid_to(ssid));
+  }
+#endif
+  body += "\",\"d\":";
+  body += this->current_;
+  body += "}";
+  this->up_body_ = std::move(body);
+  this->up_state_.store(UP_QUEUED);
+  xTaskNotifyGive(this->up_task_);
+}
+
+void LeafObd::upload_poll_() {
+  const uint8_t st = this->up_state_.load();
+  if (st == UP_OK) {
+    this->mark_sent();
+    this->up_ok_++;
+    this->up_backoff_ = 0;
+    this->up_body_.clear();
+    this->up_state_.store(UP_IDLE);
+  } else if (st == UP_FAILED) {
+    this->up_fail_++;
+    this->has_current_ = false;  // stays pending, the next attempt starts with it again
+    this->up_backoff_ = this->up_backoff_ == 0 ? UP_BACKOFF_MIN_MS : std::min(this->up_backoff_ * 2, UP_BACKOFF_MAX_MS);
+    this->up_retry_at_ = millis() + this->up_backoff_;
+    ESP_LOGW(TAG, "Upload failed (HTTP %d), next try in %u s", this->up_status_.load(),
+             (unsigned) (this->up_backoff_ / 1000));
+    this->up_body_.clear();
+    this->up_state_.store(UP_IDLE);
+  }
+}
+
+void LeafObd::upload_task_(void *arg) {
+  auto *self = static_cast<LeafObd *>(arg);
+  esp_http_client_handle_t client = nullptr;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (self->up_state_.load() != UP_QUEUED)
+      continue;
+    if (client == nullptr) {
+      esp_http_client_config_t cfg = {};
+      cfg.url = self->upload_url_.c_str();
+      cfg.method = HTTP_METHOD_POST;
+      cfg.timeout_ms = UP_TIMEOUT_MS;
+      cfg.crt_bundle_attach = esp_crt_bundle_attach;
+      cfg.keep_alive_enable = true;  // one TLS handshake for many records
+      client = esp_http_client_init(&cfg);
+      if (client == nullptr) {
+        self->up_status_.store(-1);
+        self->up_state_.store(UP_FAILED);
+        continue;
+      }
+      esp_http_client_set_header(client, "Content-Type", "application/json");
+    }
+    esp_http_client_set_post_field(client, self->up_body_.data(), (int) self->up_body_.size());
+    const esp_err_t err = esp_http_client_perform(client);
+    const int status = err == ESP_OK ? esp_http_client_get_status_code(client) : -1;
+    if (err != ESP_OK || status >= 400) {
+      esp_http_client_cleanup(client);  // fresh connection next time
+      client = nullptr;
+    }
+    self->up_status_.store(status);
+    self->up_state_.store(status >= 200 && status < 300 ? UP_OK : UP_FAILED);
+  }
+}
+#else
+void LeafObd::upload_step() {}
+void LeafObd::upload_poll_() {}
+#endif
 
 #ifdef USE_LEAF_OBD_SD
 // ------------------------------------------------------- TF card raw log

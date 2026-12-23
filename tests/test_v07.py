@@ -1,0 +1,160 @@
+"""0.7.0: driving style, costs, DC forecast, battery lifetime, hotspot records."""
+
+from datetime import datetime, timedelta
+import json
+
+from homeassistant.core import HomeAssistant
+import pytest
+
+from custom_components.leaf_vlinker import insights, leaf, tracker
+
+from .test_init import V, ZE1_2101, _setup, _st, auto_enable_custom_integrations, fake_elm  # noqa: F401
+from .test_tracker import T0, r
+
+
+def test_sparse_trip_with_outside_temp_does_not_crash():
+    """Regression 0.6.0: readings further apart than MAX_GAP_S plus outside temperature."""
+    t = tracker.Tracker()
+    for i, (soc, km) in enumerate([(80, 100), (75, 115), (70, 130)]):
+        t.update({**r(soc, km), "ambient_temp": 4.0}, T0 + timedelta(minutes=10 * i))
+    ev = t.session_ended(T0 + timedelta(minutes=21))
+    d = ev[0][1]
+    assert d["km"] == 30 and d["temp_aussen"] == 4.0
+    assert "erfasst_prozent" not in d and "fahrstil" not in d
+
+
+def test_driving_style_from_esp_counters():
+    t = tracker.Tracker()
+    t.update(r(80, 100), T0)
+    t.add_style({"st_out": 1500.0, "st_regen": 300.0, "st_acc": 1, "st_brake": 2, "st_kw_max": 72.0, "st_regen_kw_max": 31.0})
+    t.update(r(75, 110), T0 + timedelta(minutes=10))
+    t.add_style({"st_out": 1500.0, "st_regen": 150.0, "st_acc": 1, "st_brake": 0, "st_kw_max": 40.0, "st_regen_kw_max": 12.0})
+    t.update(r(70, 120), T0 + timedelta(minutes=20))
+    d = t.session_ended(T0 + timedelta(minutes=21))[0][1]
+    assert d["rekuperation_prozent"] == 15  # 450 of 3000 Wh
+    assert d["beschleunigungen_stark"] == 2 and d["bremsungen_stark"] == 2
+    assert d["beschleunigungen_je_10km"] == 1.0 and d["fahrstil"] == "normal"
+    assert d["max_kw"] == 72.0 and d["max_rekuperation_kw"] == 31.0
+    # no counters while no trip is running
+    t.add_style({"st_out": 1.0})
+    assert t.trip is None
+
+
+def test_driving_style_limits():
+    assert tracker.driving_style({"st_acc": 0, "st_out": 900, "st_regen": 90}, {"km": 25})["fahrstil"] == "sanft"
+    assert tracker.driving_style({"st_acc": 9, "st_out": 900}, {"km": 25})["fahrstil"] == "sportlich"
+    assert "fahrstil" not in tracker.driving_style({"st_acc": 3}, {"km": 1})
+    # without the ESP: regeneration share from the regular readings only
+    assert tracker.driving_style({}, {"kwh_antrieb": 4.0, "kwh_rekuperation": 0.8}) == {"rekuperation_prozent": 20}
+
+
+def _charge(t, start, typ, wallbox=None, price=None, away=None, at_home=None, n=4):
+    for i in range(n + 1):
+        d = r(40 + i * 10, 500, power_on=False, charge=typ, obc=6600 if typ != "dc_schnell" else 0,
+              hv_power=6.5 if typ != "dc_schnell" else 40.0)
+        d.update(price_home=price, price_away=away, at_home=at_home,
+                 wallbox_kwh=None if wallbox is None else wallbox + i * 4.5)
+        t.update(d, start + timedelta(minutes=40 * i))
+    end = r(80, 500, power_on=False, charge="keine", obc=0, hv_power=0)
+    end.update(price_home=price, price_away=away, at_home=at_home)
+    return t.update(end, start + timedelta(minutes=40 * n + 5))
+
+
+def test_costs_home_away_trip_and_month():
+    t = tracker.Tracker()
+    ev = _charge(t, T0, "ac_l2", wallbox=0.0, price=0.30, away=0.59, at_home=True)
+    home = ev[0][1]
+    assert home["kosten_art"] == "zu_hause" and home["preis_kwh"] == 0.3
+    assert home["kosten_eur"] == pytest.approx(18 * 0.30, abs=0.01)  # 4 x 4.5 kWh at the wallbox
+    ev = _charge(t, T0 + timedelta(days=1), "dc_schnell", away=0.59, at_home=False)
+    dc = ev[0][1]
+    assert dc["kosten_art"] == "unterwegs" and dc["kosten_eur"] == pytest.approx(16 / 0.93 * 0.59, abs=0.01)
+    price = t.energy_price()
+    assert price == pytest.approx((home["kosten_eur"] + dc["kosten_eur"]) / 32, abs=0.001)
+    # a trip costs its kWh at the price of the energy in the pack
+    t.update(r(80, 500), T0 + timedelta(days=2))
+    t.update(r(70, 530), T0 + timedelta(days=2, minutes=30))
+    trip = t.session_ended(T0 + timedelta(days=2, minutes=31))[0][1]
+    assert trip["kosten_eur"] == pytest.approx(4.0 * price, abs=0.01)
+    assert trip["kosten_100km"] == pytest.approx(trip["kosten_eur"] / 30 * 100, abs=0.01)
+    month = t.month_costs(T0)
+    assert month["laden_eur"] == pytest.approx(home["kosten_eur"] + dc["kosten_eur"], abs=0.01)
+    assert month["laden_kwh"] == 32.0 and month["fahrten"] == 1 and month["km"] == 30
+    assert tracker.Tracker(t.as_dict()).energy_price() == price  # persisted
+
+
+def test_charge_without_live_data_has_no_cost():
+    t = tracker.Tracker()
+    ev = _charge(t, T0, "ac_l2")
+    assert "kosten_eur" not in ev[0][1]
+    assert t.energy_price() is None
+
+
+def test_dc_forecast():
+    assert insights.dc_forecast([], None) is None
+    f = insights.dc_forecast([], 20.0)
+    assert f["kw"] == 42 and f["stufe"] == "normal" and f["grundlage"].startswith("typische")
+    assert insights.dc_forecast([], 40.0)["stufe"] == "gedrosselt"
+    assert insights.dc_forecast([], 47.0)["stufe"] == "stark_gedrosselt"
+    own = [{"temp_start": 20.0, "kw_bei_50": 33.6}] * 3  # 80 % of the typical value
+    f = insights.dc_forecast(own, 20.0)
+    assert f["kw"] == 34 and f["grundlage"] == "eigene Schnellladungen (3)"
+
+
+def test_lifetime_forecast():
+    assert insights.lifetime_forecast(89.0, 3000, None, [], None, None) is None
+    hist = [{"datum": "2026-01-01", "km": 40000, "temp": 12}, {"datum": "2026-12-01", "km": 47000, "temp": 31}]
+    f = insights.lifetime_forecast(89.0, 47000, None, hist, 30, 270)
+    assert f["grundlage"] == "Verlust seit neu" and f["verlust_je_10000km"] == pytest.approx(2.34, abs=0.01)
+    assert f["km_bei_70"] == 128000
+    assert f["km_pro_jahr"] == 7600 and 2037 < f["jahr_bei_70"] < 2038
+    assert f["schnellladeanteil_prozent"] == 10
+    assert insights.lifetime_forecast(89.0, 47000, 1.5, hist, None, None)["grundlage"] == "eigener Trend"
+
+
+async def test_hotspot_records(hass: HomeAssistant, fake_elm, monkeypatch) -> None:  # noqa: F811
+    """Records over the phone hotspot (webhook automation): driving style, driver, duplicates."""
+    monkeypatch.setattr("custom_components.leaf_vlinker.device_tracker.bluetooth.async_last_service_info",
+                        lambda *args, **kwargs: None)
+    trips = []
+    hass.bus.async_listen("leaf_vlinker_fahrt", lambda e: trips.append(e.data))
+    hass.states.async_set(V, "unavailable")  # Victron not heard: only the hotspot can tell "home"
+    hass.states.async_set("person.fahrer", "not_home")
+    await _setup(hass)
+    batt = leaf.payload_from_lines(ZE1_2101, "7BB").hex().upper()
+
+    def rec(s, t, c, km, f, soc_hex="62130480"):
+        r_ = {"79B:2101": batt, "797:221304": soc_hex, "797:22114E": "62114E00",
+              "743:220E01": "620E01" + km.to_bytes(3, "big").hex().upper()}
+        return {"payload": json.dumps({"s": s, "t": t, "c": c, "k": "zyklus", "r": r_, "f": f}),
+                "quelle": "hotspot", "fahrer": "Testfahrer", "person": "person.fahrer"}
+
+    t0 = int(datetime.now().timestamp()) - 600
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(10, t0, 1, 47540, [0, 0, 0, 0, 0, 0]))
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(11, t0 + 60, 2, 47550, [1200, 240, 2, 1, 65.0, 28.0]))
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(11, t0 + 60, 2, 47550, [1200, 240, 2, 1, 65.0, 28.0]))  # repeat
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(12, t0 + 120, 3, 47560, [2400, 480, 2, 1, 40.0, 10.0]))
+    await hass.async_block_till_done()
+    st = hass.states.get("sensor.leaf_akku_status")
+    assert st.attributes["quelle"] == "ESPHome-Logger über iPhone-Hotspot"
+    assert st.attributes["zuletzt_live_unterwegs"] is not None
+    # switched off: the next record comes after a long gap (new ESP boot, counters from zero)
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(13, t0 + 9000, 1, 47560, [10, 0, 0, 0, 5.0, 0.0]))
+    await hass.async_block_till_done()
+    assert len(trips) == 1
+    trip = trips[0]
+    assert trip["km"] == 20 and trip["fahrer"] == "Testfahrer"
+    assert trip["beschleunigungen_stark"] == 2 and trip["beschleunigungen_je_10km"] == 1.0
+    assert trip["fahrstil"] == "normal" and trip["rekuperation_prozent"] == 20
+    assert _st(hass, "sensor.leaf_akku_letzte_fahrt_fahrstil") == "normal"
+    # the phone came home after the departure: the car counts as home
+    hass.states.async_set("person.fahrer", "home")
+    hass.bus.async_fire("esphome.leaf_obd_record", rec(14, int(datetime.now().timestamp()), 2, 47560, [20, 0, 0, 0, 5.0, 0.0]))
+    await hass.async_block_till_done()
+    hass.states.async_set(V, "unknown")  # any watched change re-evaluates the tracker
+    await hass.async_block_till_done()
+    home = hass.states.get("device_tracker.leaf_akku_zu_hause")
+    assert home.state == "home"
+    assert "ESP-Logger über Hotspot, Handy zu Hause" in home.attributes["erkannt_durch"]
+    entry = hass.config_entries.async_entries("leaf_vlinker")[0]
+    assert entry.runtime_data.at_home is True

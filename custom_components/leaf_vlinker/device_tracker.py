@@ -36,7 +36,9 @@ class LeafHome(LeafEntity, TrackerEntity, RestoreEntity):
     Arrival (any one is enough):
     - the ESP logger is in the home WiFi (it only has power while the car is on),
     - the Victron battery monitor on the 12 V battery sends readings (Bluetooth),
-    - the vLinker dongle in the OBD socket is heard by the Bluetooth proxy.
+    - the vLinker dongle in the OBD socket is heard by the Bluetooth proxy,
+    - the ESP sends over the phone hotspot (it stays on the hotspot when the car comes home)
+      and that phone's person entered the home zone after the departure.
     Departure: the ESP logger reported "Fährt" and then left the WiFi. Bluetooth silence
     alone is no proof (the Victron often drops out for hours while the car is parked),
     so without the ESP logger the last state is kept.
@@ -81,6 +83,12 @@ class LeafHome(LeafEntity, TrackerEntity, RestoreEntity):
             and (self._departed_mono is None or info.time - self._departed_mono > AFTER_DEPARTURE_S)
         ):
             out.append("vLinker (Bluetooth)")
+        live, person = c.esp_live_at, c.esp_person
+        st = hass.states.get(person) if person else None
+        if (live is not None and st is not None and st.state == STATE_HOME
+                and (now - dt_util.as_utc(live)).total_seconds() <= HOME_STALE_S
+                and (self._departed is None or (st.last_changed - self._departed).total_seconds() > AFTER_DEPARTURE_S)):
+            out.append("ESP-Logger über Hotspot, Handy zu Hause")
         return out
 
     @callback
@@ -93,6 +101,7 @@ class LeafHome(LeafEntity, TrackerEntity, RestoreEntity):
             home = False
         if home != self._home:
             self._since = dt_util.now().isoformat(timespec="seconds")
+        self.coordinator.at_home = home  # costs: charging at home or away
         if home == self._home and sources == self._sources:
             return
         self._home, self._sources = home, sources
@@ -123,6 +132,7 @@ class LeafHome(LeafEntity, TrackerEntity, RestoreEntity):
             if self._home is not True:
                 self._since = dt_util.now().isoformat(timespec="seconds")
             self._home = True
+        self.coordinator.at_home = self._home
         self.async_on_remove(
             async_track_state_change_event(
                 self.hass, [self.esp_entity, self.moving_entity, self.coordinator.voltage_entity], self._on_change

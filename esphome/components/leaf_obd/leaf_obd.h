@@ -13,7 +13,7 @@
 
 #include <esp_partition.h>
 
-#ifdef USE_LEAF_OBD_SD
+#if defined(USE_LEAF_OBD_SD) || defined(USE_LEAF_OBD_UPLOAD)
 #include <cstdio>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -43,6 +43,9 @@ class LeafObd : public Component {
   void set_partition(const std::string &p) { this->partition_name_ = p; }
   void set_load_threshold(float amps) { this->load_threshold_ = amps; }
   void set_sd_card(bool on) { this->sd_enabled_ = on; }
+#ifdef USE_LEAF_OBD_UPLOAD
+  void set_upload_url(const std::string &url) { this->upload_url_ = url; }
+#endif
 
   void setup() override;
   void loop() override;
@@ -72,6 +75,12 @@ class LeafObd : public Component {
   uint32_t sd_frames() const { return this->sd_frames_; }
   uint32_t sd_dropped() const { return this->sd_dropped_; }
 
+  /// Upload over the iPhone hotspot (HTTPS POST to a Home Assistant webhook), called from YAML
+  /// while Wi-Fi is up but the API is not connected. Sends one record at a time in a background task.
+  void upload_step();
+  uint32_t uploaded() const { return this->up_ok_; }
+  uint32_t upload_failures() const { return this->up_fail_; }
+
  protected:
   enum class Target : uint8_t { CYCLE, WATCH, CAPTURE };
 
@@ -93,6 +102,7 @@ class LeafObd : public Component {
   void on_watch_reply_(uint32_t now);
   void finish_capture_();
   std::string record_head_(const char *kind);
+  void note_power_(float amps, float volts, uint32_t now);
 
   // ---- storage (append-only ring of records in a raw data partition)
   void storage_init_();
@@ -178,6 +188,28 @@ class LeafObd : public Component {
   std::string cap_trigger_;  // hex of the 2101 reply that started the capture
   float peak_a_{0}, peak_v_{0}, rest_a_{0}, rest_v_{0};
   bool have_peak_{false}, have_rest_{false};
+
+  // driving style: pack power sampled by the watch, sent as "f" with every cycle record
+  float st_wh_out_{0}, st_wh_regen_{0};  // Wh since boot (sampled about once a second)
+  uint16_t st_acc_{0}, st_brake_{0};     // hard accelerations / strong regenerative brakings since boot
+  float st_kw_max_{0}, st_regen_max_{0};  // peaks since the last record
+  bool st_acc_armed_{true}, st_brake_armed_{true}, st_any_{false};
+  uint32_t st_last_ms_{0};
+
+  // hotspot upload
+  void upload_poll_();
+  uint32_t up_ok_{0};
+  uint32_t up_fail_{0};
+#ifdef USE_LEAF_OBD_UPLOAD
+  static void upload_task_(void *arg);
+  std::string upload_url_;
+  std::string up_body_;            // handed to the task while up_state_ == UP_QUEUED
+  std::atomic<uint8_t> up_state_{0};
+  std::atomic<int> up_status_{0};  // HTTP status of the last attempt, -1 = no connection
+  TaskHandle_t up_task_{nullptr};
+  uint32_t up_retry_at_{0};
+  uint32_t up_backoff_{0};
+#endif
 
   // transmit lock
   bool tx_blocked_{false};

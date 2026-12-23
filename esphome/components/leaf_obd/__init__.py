@@ -7,9 +7,11 @@ The board is powered from OBD pin 8 (switched +12 V), so it only runs while the
 car is switched on and can never wake it.
 
 Extras: tyre pressures every cycle while driving, short cycles while DC fast
-charging, cell voltages under load (records of kind "last"), a transmit lock
-after CAN faults (e.g. CAN-High/Low swapped) and, optionally, every CAN frame
-in candump format on the TF card.
+charging, cell voltages under load (records of kind "last"), driving-style
+counters (key "f" of the cycle records), a transmit lock after CAN faults
+(e.g. CAN-High/Low swapped), optionally every CAN frame in candump format on
+the TF card and, with upload_url, live upload over a phone hotspot: HTTPS POST
+of each record to a Home Assistant webhook while the API is not connected.
 """
 
 import esphome.codegen as cg
@@ -17,6 +19,17 @@ from esphome.components import canbus, time
 from esphome.components.esp32 import add_partition, include_builtin_idf_component
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_TIME_ID
+
+try:  # HTTPS client + root certificates (ESPHome 2026.x)
+    from esphome.components.esp32 import request_http_client, require_certificate_bundle
+except ImportError:  # older releases
+
+    def request_http_client():
+        include_builtin_idf_component("esp_http_client")
+
+    def require_certificate_bundle():
+        pass
+
 
 try:  # ESPHome 2026.12+: also sets the FATFS/VFS options
     from esphome.components.esp32 import require_fatfs, require_vfs_dir
@@ -40,6 +53,14 @@ CONF_PARTITION_SIZE = "partition_size"
 CONF_FAST_INTERVAL = "fast_interval"
 CONF_LOAD_THRESHOLD = "load_threshold"
 CONF_SD_CARD = "sd_card"
+CONF_UPLOAD_URL = "upload_url"
+
+def _https_url(value):
+    value = cv.string_strict(value)
+    if not value.startswith("https://") or len(value) < 20:
+        raise cv.Invalid("upload_url must be a full https:// address")
+    return value
+
 
 leaf_obd_ns = cg.esphome_ns.namespace("leaf_obd")
 LeafObd = leaf_obd_ns.class_("LeafObd", cg.Component)
@@ -61,6 +82,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_LOAD_THRESHOLD, default=120): cv.float_range(min=30, max=400),
         # raw CAN log on the TF card (SPI: SCLK 14, MISO 2, MOSI 15, CS 13 on the T-CAN485)
         cv.Optional(CONF_SD_CARD, default=False): cv.boolean,
+        # https://<nabu casa address>/api/webhook/<id>: records go there while the API is not connected
+        cv.Optional(CONF_UPLOAD_URL): _https_url,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -84,5 +107,10 @@ async def to_code(config):
         require_vfs_dir()
         for name in ("sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi", "wear_levelling"):
             include_builtin_idf_component(name)
+    if CONF_UPLOAD_URL in config:
+        cg.add(var.set_upload_url(config[CONF_UPLOAD_URL]))
+        cg.add_define("USE_LEAF_OBD_UPLOAD")
+        request_http_client()
+        require_certificate_bundle()
     # raw flash ring buffer for the records while the car is away from Wi-Fi
     add_partition(config[CONF_PARTITION], "data", "undefined", config[CONF_PARTITION_SIZE] & ~0xFFF)

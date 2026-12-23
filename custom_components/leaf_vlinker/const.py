@@ -38,6 +38,11 @@ DEFAULT_ESP_STATUS_ENTITY = "binary_sensor.leaf_obd_verbunden"
 CONF_ESP_MOVING_ENTITY = "esp_moving_entity"
 DEFAULT_ESP_MOVING_ENTITY = "binary_sensor.leaf_obd_fahrt"
 HOME_STALE_S = 300
+# costs: live price at home (evcc, EUR/kWh incl. the solar share) and the price away (DC / public)
+CONF_PRICE_HOME_ENTITY = "price_home_entity"
+DEFAULT_PRICE_HOME_ENTITY = "sensor.evcc_tariff_price_loadpoints"
+CONF_PRICE_AWAY_ENTITY = "price_away_entity"
+DEFAULT_PRICE_AWAY_ENTITY = "input_number.strompreis_laden_unterwegs"
 DEFAULT_START_DELAY = 30  # s after the car woke up
 DEFAULT_INTERVAL = 60  # s between battery reads while awake
 DEFAULT_NOMINAL_VOLTAGE = 360.0  # 96s NMC pack, used for kWh estimates

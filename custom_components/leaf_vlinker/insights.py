@@ -352,3 +352,80 @@ def weak_cells_under_load(stats: dict[str, Any] | None) -> list[dict[str, Any]]:
         return []
     out = [{"zelle": i + 1, "mehr_widerstand_mohm": e} for i, e in enumerate(stats["ema"]) if e >= LOAD_EXTRA_MOHM]
     return sorted(out, key=lambda x: -x["mehr_widerstand_mohm"])
+
+
+# ------------------------------------------------- DC power forecast (rapid gate)
+# Typical power of a 40 kWh Leaf (ZE1) around 50 % SOC by pack temperature (rough community
+# values; the pack has no active cooling, so a warm pack is throttled hard).
+DC_TYPICAL = ((0.0, 20.0), (10.0, 30.0), (20.0, 42.0), (30.0, 45.0), (35.0, 38.0), (40.0, 30.0),
+              (45.0, 22.0), (50.0, 15.0), (55.0, 10.0))
+DC_WARN_C = 35.0
+DC_HARD_C = 45.0
+
+
+def _interp(table: tuple[tuple[float, float], ...], x: float) -> float:
+    if x <= table[0][0]:
+        return table[0][1]
+    for (x0, y0), (x1, y1) in zip(table, table[1:], strict=False):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return table[-1][1]
+
+
+def dc_forecast(charges: list[dict[str, Any]], temp: float | None) -> dict[str, Any] | None:
+    """Expected DC fast-charge power at the current pack temperature.
+
+    The typical curve is scaled by how the own fast charges compared with it (median ratio of
+    the power at 50 % SOC, or the mean power), once there are at least three of them.
+    """
+    if temp is None:
+        return None
+    pts = [(c["temp_start"], c.get("kw_bei_50") or c.get("mittel_kw")) for c in charges
+           if c.get("temp_start") is not None and (c.get("kw_bei_50") or c.get("mittel_kw"))]
+    kw = _interp(DC_TYPICAL, temp)
+    basis = "typische Werte Leaf 40 kWh"
+    if len(pts) >= 3:
+        factor = min(1.5, max(0.5, median(p / _interp(DC_TYPICAL, t) for t, p in pts)))
+        kw *= factor
+        basis = f"eigene Schnellladungen ({len(pts)})"
+    stage = "normal" if temp < DC_WARN_C else "gedrosselt" if temp < DC_HARD_C else "stark_gedrosselt"
+    return {"kw": round(kw), "akkutemperatur": temp, "stufe": stage, "grundlage": basis}
+
+
+# ------------------------------------------------------ battery lifetime
+LIFE_END_SOH = 70.0
+
+
+def lifetime_forecast(soh: float | None, km: float | None, trend_10k: float | None,
+                      history: list[dict[str, Any]], qc: int | None, ac: int | None) -> dict[str, Any] | None:
+    """When the pack reaches 70 % SOH: by odometer and, with enough history, by year.
+
+    Uses the own SOH trend per 10 000 km once it is plausible, else the loss since new.
+    Linear, so only a rough guide (packs usually lose faster early on).
+    """
+    if soh is None or not km or km < 5000 or soh <= LIFE_END_SOH:
+        return None
+    since_new = (100.0 - soh) / (km / 10000.0)
+    trend_ok = trend_10k is not None and 0.2 <= trend_10k <= 10
+    loss = trend_10k if trend_ok else since_new
+    if loss < 0.05:
+        return None
+    km_end = km + (soh - LIFE_END_SOH) / loss * 10000.0
+    out: dict[str, Any] = {
+        "km_bei_70": int(round(km_end, -3)),
+        "verlust_je_10000km": round(loss, 2),
+        "grundlage": "eigener Trend" if trend_ok else "Verlust seit neu",
+        "schnellladeanteil_prozent": round(qc / (qc + ac) * 100) if qc is not None and ac and qc + ac > 0 else None,
+    }
+    pts = [(h["datum"], h["km"]) for h in history if h.get("km") is not None and h.get("datum")]
+    if len(pts) >= 2:
+        d0, d1 = datetime.fromisoformat(pts[0][0]), datetime.fromisoformat(pts[-1][0])
+        days = (d1 - d0).days
+        if days >= 30 and pts[-1][1] > pts[0][1]:
+            per_year = (pts[-1][1] - pts[0][1]) / days * 365
+            out["km_pro_jahr"] = int(round(per_year, -2))
+            out["jahr_bei_70"] = round(d1.year + d1.timetuple().tm_yday / 365 + (km_end - km) / per_year, 1)
+    hot = [h for h in history if h.get("temp") is not None]
+    if len(hot) >= 10:
+        out["tage_ueber_30_grad_prozent"] = round(sum(1 for h in hot if h["temp"] >= 30) / len(hot) * 100)
+    return out

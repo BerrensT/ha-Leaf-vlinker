@@ -237,6 +237,14 @@
       "trip_kwh": {
         "name": "Last trip energy"
       },
+      "driving_style": {
+        "name": "Letzte Fahrt Fahrstil",
+        "state": {
+          "sanft": "Sanft",
+          "normal": "Normal",
+          "sportlich": "Sportlich"
+        }
+      },
       "trip_kwh_100km": {
         "name": "Last trip consumption"
       },
