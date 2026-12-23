@@ -1,13 +1,23 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
+#include "esphome/core/defines.h"
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/canbus/canbus.h"
 #include "esphome/components/time/real_time_clock.h"
 
 #include <esp_partition.h>
+
+#ifdef USE_LEAF_OBD_SD
+#include <cstdio>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 
 namespace esphome {
 namespace leaf_obd {
@@ -18,14 +28,21 @@ struct Request {
   uint16_t rx;
   const char *hex;  // service + data, e.g. "2101"
   uint8_t every;    // 1 = every cycle, 5 = heavy, 60 = rare, 0 = full scan only
+  uint8_t flags;    // F_DRIVE / F_CHARGE
 };
+
+static constexpr uint8_t F_DRIVE = 1;   // every cycle while the car is driving (tyre pressures)
+static constexpr uint8_t F_CHARGE = 2;  // part of the short cycles while DC fast charging
 
 class LeafObd : public Component {
  public:
   void set_canbus(canbus::Canbus *bus) { this->bus_ = bus; }
   void set_time(time::RealTimeClock *clock) { this->clock_ = clock; }
   void set_interval(uint32_t ms) { this->interval_ = ms; }
+  void set_fast_interval(uint32_t ms) { this->fast_interval_ = ms; }
   void set_partition(const std::string &p) { this->partition_name_ = p; }
+  void set_load_threshold(float amps) { this->load_threshold_ = amps; }
+  void set_sd_card(bool on) { this->sd_enabled_ = on; }
 
   void setup() override;
   void loop() override;
@@ -41,21 +58,63 @@ class LeafObd : public Component {
   void mark_sent();
   uint32_t cycles() const { return this->cycle_; }
 
+  /// Transmit lock: set after CAN errors (e.g. CAN-High/Low swapped). Listening goes on.
+  bool tx_blocked() const { return this->tx_blocked_; }
+  uint8_t failed_boots() const { return this->fail_boots_; }
+  void clear_tx_block();
+  bool driving() const { return this->driving_; }
+  bool dc_charging() const { return this->dc_; }
+  uint32_t load_captures() const { return this->captures_; }
+  /// 0 = no card configured, 1 = writing, 2 = card missing or failed
+  uint8_t sd_state() const { return this->sd_state_; }
+  uint32_t sd_frames() const { return this->sd_frames_; }
+  uint32_t sd_dropped() const { return this->sd_dropped_; }
+
  protected:
+  enum class Target : uint8_t { CYCLE, WATCH, CAPTURE };
+
   // ---- CAN / ISO-TP
   void on_frame_(const canbus::CanFrame &frame);
-  void send_request_(const Request &req);
+  void send_request_(const Request &req, Target target);
+  void send_frame_(uint16_t id, const uint8_t *data, uint8_t len);
   void finish_request_(bool ok);
   void note_broadcast_(const canbus::CanFrame &frame);
+  void check_bus_(uint32_t now);
+  void abort_tx_();
+  void trip_tx_block_(const char *why);
 
   // ---- polling
-  void start_cycle_(uint32_t now);
+  void start_cycle_(uint32_t now, bool fast);
   void next_request_();
+  void close_cycle_record_();
+  void note_state_(const Request &req);
+  void on_watch_reply_(uint32_t now);
+  void finish_capture_();
+  std::string record_head_(const char *kind);
 
   // ---- storage (append-only ring of records in a raw data partition)
   void storage_init_();
   bool storage_append_(const std::string &payload);
   uint32_t sector_of_(uint32_t off) const { return off / SECTOR; }
+
+#ifdef USE_LEAF_OBD_SD
+  // ---- raw CAN log on the TF card (candump format), written by a background task
+  void sd_setup_();
+  void sd_log_(uint32_t id, bool ext, const uint8_t *data, uint8_t len);
+  void sd_handover_(uint32_t now);
+  bool sd_open_next_();
+  static void sd_task_(void *arg);
+  FILE *sd_file_{nullptr};
+  uint32_t sd_file_no_{0};
+  uint32_t sd_file_bytes_{0};
+  char *sd_buf_[2]{nullptr, nullptr};
+  size_t sd_len_[2]{0, 0};
+  uint8_t sd_active_{0};
+  std::atomic<bool> sd_busy_{false};
+  TaskHandle_t sd_task_handle_{nullptr};
+  uint32_t sd_last_handover_{0};
+  int64_t sd_epoch_us_{0};  // wall clock at esp_timer 0, 0 = unknown (relative time)
+#endif
 
   struct Seen {
     uint16_t id;
@@ -74,21 +133,63 @@ class LeafObd : public Component {
   time::RealTimeClock *clock_{nullptr};
   std::string partition_name_{"leaflog"};
   uint32_t interval_{60000};
+  uint32_t fast_interval_{15000};
+  float load_threshold_{120.0f};
+  bool sd_enabled_{false};
+  HighFrequencyLoopRequester high_freq_;
 
   // request queue of the running cycle
   std::vector<const Request *> queue_;
   size_t queue_pos_{0};
   bool cycle_running_{false};
   bool scan_cycle_{false};
+  bool fast_cycle_{false};
   bool scan_requested_{true};  // first cycle after power-on does a full read-out
   uint32_t cycle_{0};
+  uint32_t full_cycles_{0};
   uint32_t last_cycle_start_{0};
+  uint32_t last_full_{0};
   std::string record_;  // JSON being built for the running cycle
   bool record_has_values_{false};
 
+  // car state, taken from the replies of each cycle
+  bool power_on_{false};
+  bool dc_{false};
+  bool driving_{false};
+  uint8_t gear_{0};
+  float speed_{0};
+  bool got_power_{false};
+  uint16_t cycle_replies_{0};
+  uint8_t quiet_cycles_{0};
+  bool sleeping_{false};  // bus did not answer: no sending until traffic is heard
+  bool heard_{false};
+  uint32_t sleep_since_{0};
+
+  // load watch (pack current about once a second while the car is on) and captures
+  std::vector<const Request *> extra_;
+  size_t extra_pos_{0};
+  uint32_t last_watch_{0};
+  uint32_t last_capture_{0};
+  uint32_t captures_{0};
+  std::string cap_record_;
+  std::string cap_trigger_;  // hex of the 2101 reply that started the capture
+  float peak_a_{0}, peak_v_{0}, rest_a_{0}, rest_v_{0};
+  bool have_peak_{false}, have_rest_{false};
+
+  // transmit lock
+  bool tx_blocked_{false};
+  bool any_reply_{false};
+  uint8_t fail_boots_{0};
+  uint8_t last_tec_{0};
+  uint32_t stuck_since_{0};
+  uint32_t last_bus_check_{0};
+  ESPPreferenceObject pref_;
+
   // ISO-TP state of the request in flight
   const Request *active_{nullptr};
+  Target target_{Target::CYCLE};
   uint32_t sent_at_{0};
+  uint32_t last_tx_{0};
   std::vector<uint8_t> rx_buf_;
   uint16_t rx_expected_{0};
   uint8_t rx_seq_{0};
@@ -105,6 +206,11 @@ class LeafObd : public Component {
   uint32_t current_off_{0};
   uint32_t current_next_{0};
   bool has_current_{false};
+
+  // SD statistics (also used without a card: always 0)
+  uint8_t sd_state_{0};
+  uint32_t sd_frames_{0};
+  uint32_t sd_dropped_{0};
 };
 
 }  // namespace leaf_obd

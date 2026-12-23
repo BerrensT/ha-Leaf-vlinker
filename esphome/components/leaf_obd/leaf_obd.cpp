@@ -5,9 +5,30 @@
 #include "esphome/core/helpers.h"
 
 #include <algorithm>
+#include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+
+#include <esp_timer.h>
+
+#if __has_include(<driver/twai.h>)
+#include <driver/twai.h>
+#define LEAF_OBD_HAS_TWAI 1
+#endif
+
+#ifdef USE_LEAF_OBD_SD
+#include <dirent.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <driver/gpio.h>
+#include <driver/sdspi_host.h>
+#include <driver/spi_common.h>
+#include <esp_vfs_fat.h>
+#include <sdmmc_cmd.h>
+#endif
 
 namespace esphome {
 namespace leaf_obd {
@@ -15,67 +36,80 @@ namespace leaf_obd {
 static const char *const TAG = "leaf_obd";
 
 static constexpr uint32_t REPLY_TIMEOUT_MS = 250;  // per frame
+static constexpr uint32_t START_DELAY_MS = 5000;   // give the car 5 s after power-on
+static constexpr uint32_t WATCH_EVERY_MS = 1000;   // pack current while the car is on
+static constexpr uint32_t CAPTURE_GAP_MS = 60000;  // at most one load capture per minute
+static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
+static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
+static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
+static constexpr uint8_t TEC_LIMIT = 96;           // CAN error warning limit
+static constexpr uint8_t FAIL_BOOTS_LIMIT = 3;     // boots without any answer before the lock stays on
 
 // Same requests as the vLinker path of the integration (read-only services 21/22/19/18 only).
 // every: 1 = each cycle, 5 = every 5th cycle, 60 = every 60th cycle, 0 = full read-out only
+// flags: F_DRIVE = every cycle while driving, F_CHARGE = also in the short cycles while DC fast charging
 static const Request REQUESTS[] = {
     // car state first
-    {0x797, 0x79A, "221304", 1},  // power switch
-    {0x797, 0x79A, "22114E", 1},  // charge mode
-    {0x797, 0x79A, "221234", 1},  // plug state
-    {0x79B, 0x7BB, "2101", 1},    // battery: SOC, Ah, Hx, V, A, 12 V, isolation
-    {0x79B, 0x7BB, "2103", 1},    // min/max cell voltage
-    {0x797, 0x79A, "221183", 1},  // 12 V current
-    {0x743, 0x763, "220E01", 1},  // odometer
-    {0x797, 0x79A, "221236", 1},  // OBC power
-    {0x797, 0x79A, "221156", 1},  // gear
-    {0x797, 0x79A, "22121A", 1},  // speed
-    {0x797, 0x79A, "221146", 1},  // motor power
-    {0x797, 0x79A, "221255", 1},  // motor rpm
-    {0x797, 0x79A, "221152", 1},  // aux power
-    {0x797, 0x79A, "221151", 1},  // climate power
-    {0x797, 0x79A, "221248", 1},  // HV current (VCM)
-    {0x797, 0x79A, "221254", 1},  // motor torque
-    {0x740, 0x760, "221115", 1},  // accelerator pedal (READY only)
-    {0x740, 0x760, "221208", 1},  // steering angle
-    {0x740, 0x760, "221209", 1},  // brake pressure
+    {0x797, 0x79A, "221304", 1, F_CHARGE},  // power switch
+    {0x797, 0x79A, "22114E", 1, F_CHARGE},  // charge mode
+    {0x797, 0x79A, "221234", 1, 0},         // plug state
+    {0x79B, 0x7BB, "2101", 1, F_CHARGE},    // battery: SOC, Ah, Hx, V, A, 12 V, isolation
+    {0x79B, 0x7BB, "2103", 1, F_CHARGE},    // min/max cell voltage
+    {0x797, 0x79A, "221183", 1, 0},         // 12 V current
+    {0x743, 0x763, "220E01", 1, 0},         // odometer
+    {0x797, 0x79A, "221236", 1, 0},         // OBC power
+    {0x797, 0x79A, "221156", 1, 0},         // gear
+    {0x797, 0x79A, "22121A", 1, 0},         // speed
+    {0x797, 0x79A, "221146", 1, 0},         // motor power
+    {0x797, 0x79A, "221255", 1, 0},         // motor rpm
+    {0x797, 0x79A, "221152", 1, 0},         // aux power
+    {0x797, 0x79A, "221151", 1, 0},         // climate power
+    {0x797, 0x79A, "221248", 1, 0},         // HV current (VCM)
+    {0x797, 0x79A, "221254", 1, 0},         // motor torque
+    {0x740, 0x760, "221115", 1, 0},         // accelerator pedal (READY only)
+    {0x740, 0x760, "221208", 1, 0},         // steering angle
+    {0x740, 0x760, "221209", 1, 0},         // brake pressure
+    {0x743, 0x763, "220E2E", 1, 0},         // range on the dash
     // heavy
-    {0x79B, 0x7BB, "2102", 5},    // 96 cells
-    {0x79B, 0x7BB, "2104", 5},    // temperatures
-    {0x79B, 0x7BB, "2106", 5},    // balancing shunts
-    {0x797, 0x79A, "22115D", 5},  // ambient
-    {0x797, 0x79A, "221261", 5},
-    {0x797, 0x79A, "221262", 5},
-    {0x797, 0x79A, "221103", 5},
-    {0x797, 0x79A, "221106", 5},
-    {0x797, 0x79A, "22110F", 5},
-    {0x797, 0x79A, "221318", 5},
-    {0x797, 0x79A, "22131A", 5},
-    {0x743, 0x763, "220E25", 5},  // tyre pressures (sensors only send while driving)
-    {0x743, 0x763, "220E26", 5},
-    {0x743, 0x763, "220E27", 5},
-    {0x743, 0x763, "220E28", 5},
-    {0x743, 0x763, "220E2E", 5},  // range on the dash
-    {0x743, 0x763, "220E2D", 5},  // SOC on the dash
-    {0x744, 0x764, "2110", 5},    // climate: cabin, evaporator, compressor
-    {0x784, 0x78C, "221121", 5},  // motor temperature
-    {0x784, 0x78C, "221225", 5},  // inverter torque
-    {0x797, 0x79A, "221128", 5},  // requested torque
-    {0x740, 0x760, "221102", 5},  // wheel speeds
-    {0x740, 0x760, "221103", 5},
-    {0x740, 0x760, "221104", 5},
-    {0x740, 0x760, "221105", 5},
-    {0x745, 0x765, "2109", 5},    // stalk switches (lights, wipers)
+    {0x79B, 0x7BB, "2102", 5, 0},           // 96 cells
+    {0x79B, 0x7BB, "2104", 5, F_CHARGE},    // temperatures
+    {0x79B, 0x7BB, "2106", 5, 0},           // balancing shunts
+    {0x797, 0x79A, "22115D", 5, 0},         // ambient
+    {0x797, 0x79A, "221261", 5, 0},
+    {0x797, 0x79A, "221262", 5, 0},
+    {0x797, 0x79A, "221103", 5, 0},
+    {0x797, 0x79A, "221106", 5, 0},
+    {0x797, 0x79A, "22110F", 5, 0},
+    {0x797, 0x79A, "221318", 5, 0},
+    {0x797, 0x79A, "22131A", 5, 0},
+    {0x743, 0x763, "220E25", 5, F_DRIVE},   // tyre pressures (sensors only send while driving)
+    {0x743, 0x763, "220E26", 5, F_DRIVE},
+    {0x743, 0x763, "220E27", 5, F_DRIVE},
+    {0x743, 0x763, "220E28", 5, F_DRIVE},
+    {0x743, 0x763, "220E2D", 5, 0},         // SOC on the dash
+    {0x744, 0x764, "2110", 5, 0},           // climate: cabin, evaporator, compressor
+    {0x784, 0x78C, "221121", 5, 0},         // motor temperature
+    {0x784, 0x78C, "221225", 5, 0},         // inverter torque
+    {0x797, 0x79A, "221128", 5, 0},         // requested torque
+    {0x740, 0x760, "221102", 5, 0},         // wheel speeds
+    {0x740, 0x760, "221103", 5, 0},
+    {0x740, 0x760, "221104", 5, 0},
+    {0x740, 0x760, "221105", 5, 0},
+    {0x745, 0x765, "2109", 5, 0},           // stalk switches (lights, wipers)
     // rare
-    {0x79B, 0x7BB, "2161", 60},   // SOH
-    {0x797, 0x79A, "221203", 60}, // QC count
-    {0x797, 0x79A, "221205", 60}, // AC count
-    {0x797, 0x79A, "2181", 60},   // VIN
-    {0x79B, 0x7BB, "2162", 60},   // lifetime counters and histograms
-    {0x79B, 0x7BB, "210C", 60},   // LBC counter
-    {0x79B, 0x7BB, "2183", 60},   // battery part number
-    {0x79B, 0x7BB, "2184", 60},   // battery serial number
+    {0x79B, 0x7BB, "2161", 60, 0},          // SOH
+    {0x797, 0x79A, "221203", 60, 0},        // QC count
+    {0x797, 0x79A, "221205", 60, 0},        // AC count
+    {0x797, 0x79A, "2181", 60, 0},          // VIN
+    {0x79B, 0x7BB, "2162", 60, 0},          // lifetime counters and histograms
+    {0x79B, 0x7BB, "210C", 60, 0},          // LBC counter
+    {0x79B, 0x7BB, "2183", 60, 0},          // battery part number
+    {0x79B, 0x7BB, "2184", 60, 0},          // battery serial number
 };
+
+// Load watch and load capture (pack current once a second; cells when the pack is under load)
+static const Request REQ_PACK{0x79B, 0x7BB, "2101", 0, 0};
+static const Request REQ_CELLS{0x79B, 0x7BB, "2102", 0, 0};
 
 // Passive listening: every CAN id outside the diagnostic range that reaches the OBD socket is
 // counted (with its latest payload) and reported every BROADCAST_EVERY cycles. Nothing is sent.
@@ -100,11 +134,12 @@ static std::string fmt(const char *f, ...) {
   return std::string(buf, n < 0 ? 0 : (n < (int) sizeof(buf) ? n : sizeof(buf) - 1));
 }
 
+static const char *const HEX_DIGITS = "0123456789ABCDEF";
+
 static void hex_append(std::string &out, const uint8_t *d, size_t n) {
-  static const char *H = "0123456789ABCDEF";
   for (size_t i = 0; i < n; i++) {
-    out.push_back(H[d[i] >> 4]);
-    out.push_back(H[d[i] & 0x0F]);
+    out.push_back(HEX_DIGITS[d[i] >> 4]);
+    out.push_back(HEX_DIGITS[d[i] & 0x0F]);
   }
 }
 
@@ -118,130 +153,341 @@ static size_t hex_to_bytes(const char *hex, uint8_t *out, size_t max) {
   return n;
 }
 
+static int32_t s32(const std::vector<uint8_t> &b, size_t i) {
+  return (int32_t) (((uint32_t) b[i] << 24) | ((uint32_t) b[i + 1] << 16) | ((uint32_t) b[i + 2] << 8) | b[i + 3]);
+}
+
+// 21 01 reply incl. SID: pack current (A, positive = into the pack) and pack voltage (V)
+static bool pack_iv(const std::vector<uint8_t> &b, float &amps, float &volts) {
+  if (b.size() < 41 || b[0] != 0x61 || b[1] != 0x01)
+    return false;
+  float second = s32(b, 8) / 1024.0f;  // data bytes 6-9, the accurate one
+  amps = std::fabs(second) < 700 ? second : s32(b, 2) / 1024.0f;
+  volts = ((b[20] << 8) | b[21]) / 100.0f;
+  return volts > 100 && volts < 500;
+}
+
+// positive reply 62 xx yy to the request 22 xx yy?
+static bool is_reply_to(const std::vector<uint8_t> &b, const Request &req) {
+  uint8_t q[3];
+  if (hex_to_bytes(req.hex, q, sizeof(q)) != 3 || q[0] != 0x22 || b.size() < 4)
+    return false;
+  return b[0] == 0x62 && b[1] == q[1] && b[2] == q[2];
+}
+
 // ------------------------------------------------------------------ setup
 void LeafObd::setup() {
   if (scan_list.empty()) {
     for (auto &e : ECUS)
       for (auto *r : SCAN_REQUESTS)
-        scan_list.push_back({e[0], e[1], r, 0});
+        scan_list.push_back({e[0], e[1], r, 0, 0});
   }
+  this->pref_ = global_preferences->make_preference<uint8_t>(fnv1_hash("leaf_obd_txlock"));
+  uint8_t fails = 0;
+  if (this->pref_.load(&fails))
+    this->fail_boots_ = fails;
+  if (this->fail_boots_ >= FAIL_BOOTS_LIMIT) {
+    this->tx_blocked_ = true;
+    ESP_LOGW(TAG, "Transmit lock is on (%u starts without any answer) - only listening", (unsigned) this->fail_boots_);
+  }
+  this->last_capture_ = millis() - CAPTURE_GAP_MS;
   this->bus_->add_frame_callback([this](const canbus::CanFrame &frame) { this->on_frame_(frame); });
   this->storage_init_();
+#ifdef USE_LEAF_OBD_SD
+  if (this->sd_enabled_)
+    this->sd_setup_();
+#endif
 }
 
 void LeafObd::dump_config() {
   ESP_LOGCONFIG(TAG, "Leaf OBD logger (read-only)");
-  ESP_LOGCONFIG(TAG, "  Interval: %u ms", (unsigned) this->interval_);
+  ESP_LOGCONFIG(TAG, "  Interval: %u ms, DC fast charging: %u ms, load capture from %.0f A", (unsigned) this->interval_,
+                (unsigned) this->fast_interval_, this->load_threshold_);
+  ESP_LOGCONFIG(TAG, "  Transmit lock: %s (%u failed starts)", this->tx_blocked_ ? "ON" : "off",
+                (unsigned) this->fail_boots_);
   if (this->part_ != nullptr) {
     ESP_LOGCONFIG(TAG, "  Log partition '%s': %u kB, %u records pending", this->partition_name_.c_str(),
                   (unsigned) (this->part_->size / 1024), (unsigned) this->pending_);
   } else {
-    ESP_LOGE(TAG, "  Log partition '%s' not found – records are not buffered!", this->partition_name_.c_str());
+    ESP_LOGE(TAG, "  Log partition '%s' not found - records are not buffered!", this->partition_name_.c_str());
   }
+#ifdef USE_LEAF_OBD_SD
+  ESP_LOGCONFIG(TAG, "  Raw CAN log on TF card: %s", this->sd_enabled_ ? "yes" : "no");
+#endif
 }
 
 // ------------------------------------------------------------------- loop
 void LeafObd::loop() {
-  uint32_t now = millis();
+  const uint32_t now = millis();
+  this->check_bus_(now);
+#ifdef USE_LEAF_OBD_SD
+  if (this->sd_enabled_)
+    this->sd_handover_(now);
+#endif
+  const bool busy = this->active_ != nullptr || this->cycle_running_ || this->extra_pos_ < this->extra_.size();
+  this->high_freq_.set(busy || this->sd_enabled_);
+
   if (this->active_ != nullptr) {
     if (this->rx_done_ || this->rx_failed_) {
       this->finish_request_(this->rx_done_);
     } else if (now - this->sent_at_ > REPLY_TIMEOUT_MS) {
       this->finish_request_(false);  // no answer
     }
-  } else if (this->cycle_running_) {
+    return;
+  }
+  if (this->sleeping_ && this->heard_ && now - this->sleep_since_ >= MIN_SLEEP_MS) {
+    this->sleeping_ = false;
+    this->quiet_cycles_ = 0;
+    this->last_full_ = now - this->interval_;  // next cycle right away
+    ESP_LOGI(TAG, "CAN traffic again - polling resumes");
+  }
+  if (this->tx_blocked_ || this->sleeping_) {
+    if (this->cycle_running_) {
+      this->queue_pos_ = this->queue_.size();
+      this->next_request_();  // store what the cycle got so far
+    }
+    this->extra_.clear();
+    this->extra_pos_ = 0;
+    this->cap_record_.clear();
+    return;
+  }
+  if (this->extra_pos_ < this->extra_.size()) {
+    this->send_request_(*this->extra_[this->extra_pos_++], Target::CAPTURE);
+    return;
+  }
+  if (this->cycle_running_) {
     this->next_request_();
-  } else if (this->cycle_ == 0 || now - this->last_cycle_start_ >= this->interval_) {
-    // give the car 5 s after power-on before the first request
-    if (now > 5000)
-      this->start_cycle_(now);
+    return;
+  }
+  if (now < START_DELAY_MS)
+    return;
+  if (this->cycle_ == 0 || now - this->last_full_ >= this->interval_) {
+    this->start_cycle_(now, false);
+  } else if (this->dc_ && now - this->last_cycle_start_ >= this->fast_interval_) {
+    this->start_cycle_(now, true);
+  } else if (this->power_on_ && !this->dc_ && now - this->last_watch_ >= WATCH_EVERY_MS) {
+    this->last_watch_ = now;
+    this->send_request_(REQ_PACK, Target::WATCH);
   }
 }
 
-void LeafObd::start_cycle_(uint32_t now) {
-  this->last_cycle_start_ = now;
-  this->cycle_++;
-  this->queue_.clear();
-  this->queue_pos_ = 0;
-  this->scan_cycle_ = this->scan_requested_;
-  this->scan_requested_ = false;
-  this->silent_.clear();
-  uint32_t c = this->cycle_ - 1;
-  for (auto &r : REQUESTS) {
-    if (r.every == 1 || (r.every > 1 && c % r.every == 0))
-      this->queue_.push_back(&r);
-  }
-  if (this->scan_cycle_) {
-    for (auto &r : scan_list)
-      this->queue_.push_back(&r);
-  }
+std::string LeafObd::record_head_(const char *kind) {
   uint32_t ts = 0;
   if (this->clock_ != nullptr) {
     auto t = this->clock_->now();
     if (t.is_valid())
       ts = t.timestamp;
   }
-  this->record_ = fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
-                              (unsigned) ts, (unsigned) this->cycle_, this->scan_cycle_ ? "scan" : "zyklus");
+  return fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_, (unsigned) ts,
+             (unsigned) this->cycle_, kind);
+}
+
+void LeafObd::start_cycle_(uint32_t now, bool fast) {
+  this->last_cycle_start_ = now;
+  this->cycle_++;
+  this->fast_cycle_ = fast;
+  this->scan_cycle_ = false;
+  this->queue_.clear();
+  this->queue_pos_ = 0;
+  this->silent_.clear();
+  this->cycle_replies_ = 0;
+  if (fast) {
+    for (auto &r : REQUESTS) {
+      if (r.flags & F_CHARGE)
+        this->queue_.push_back(&r);
+    }
+  } else {
+    this->last_full_ = now;
+    this->full_cycles_++;
+    this->scan_cycle_ = this->scan_requested_;
+    this->scan_requested_ = false;
+    this->got_power_ = false;
+    this->gear_ = 0;
+    this->speed_ = 0;
+    const uint32_t c = this->full_cycles_ - 1;
+    for (auto &r : REQUESTS) {
+      bool due = r.every == 1 || (r.every > 1 && c % r.every == 0) || ((r.flags & F_DRIVE) && this->driving_);
+      if (due)
+        this->queue_.push_back(&r);
+    }
+    if (this->scan_cycle_) {
+      for (auto &r : scan_list)
+        this->queue_.push_back(&r);
+    }
+  }
+  this->record_ = this->record_head_(this->scan_cycle_ ? "scan" : (fast ? "schnell" : "zyklus"));
   this->record_has_values_ = false;
   this->cycle_running_ = true;
 }
 
+void LeafObd::close_cycle_record_() {
+  this->record_ += "}";
+  if (!this->fast_cycle_ && (this->full_cycles_ - 1) % BROADCAST_EVERY == 0 && !this->seen_.empty()) {
+    std::string b = ",\"b\":{";
+    bool first = true;
+    for (auto &s : this->seen_) {
+      if (s.count == 0)
+        continue;
+      b += fmt("%s\"%03X\":[%u,\"", first ? "" : ",", s.id, (unsigned) s.count);
+      hex_append(b, s.data, s.len);
+      b += "\"]";
+      s.count = 0;
+      first = false;
+    }
+    b += "}";
+    if (!first && this->record_.size() + b.size() < 3900) {
+      this->record_ += b;
+      this->record_has_values_ = true;
+    }
+  }
+  this->record_ += "}";
+  if (this->record_has_values_) {
+    if (!this->storage_append_(this->record_))
+      ESP_LOGW(TAG, "Record could not be stored");
+  }
+  this->record_.clear();
+}
+
 void LeafObd::next_request_() {
-  if (this->queue_pos_ >= this->queue_.size()) {
-    this->cycle_running_ = false;
-    this->record_ += "}";
-    if ((this->cycle_ - 1) % BROADCAST_EVERY == 0 && !this->seen_.empty()) {
-      std::string b = ",\"b\":{";
-      bool first = true;
-      for (auto &s : this->seen_) {
-        if (s.count == 0)
-          continue;
-        b += fmt("%s\"%03X\":[%u,\"", first ? "" : ",", s.id, (unsigned) s.count);
-        hex_append(b, s.data, s.len);
-        b += "\"]";
-        s.count = 0;
-        first = false;
-      }
-      b += "}";
-      if (!first && this->record_.size() + b.size() < 3900) {
-        this->record_ += b;
-        this->record_has_values_ = true;
-      }
+  if (this->queue_pos_ < this->queue_.size()) {
+    const Request *req = this->queue_[this->queue_pos_++];
+    for (uint16_t tx : this->silent_) {
+      if (tx == req->tx)
+        return;  // unit did not answer earlier in this cycle (e.g. ABS with the car not in READY)
     }
-    this->record_ += "}";
-    if (this->record_has_values_) {
-      if (!this->storage_append_(this->record_))
-        ESP_LOGW(TAG, "Record could not be stored");
-    } else {
-      ESP_LOGD(TAG, "Cycle %u: no answers (car off?)", (unsigned) this->cycle_);
-    }
-    this->record_.clear();
+    this->send_request_(*req, Target::CYCLE);
     return;
   }
-  const Request *req = this->queue_[this->queue_pos_++];
-  for (uint16_t tx : this->silent_) {
-    if (tx == req->tx)
-      return;  // unit did not answer earlier in this cycle (e.g. ABS with the car not in READY)
+  // cycle finished
+  this->cycle_running_ = false;
+  this->close_cycle_record_();
+  if (this->fast_cycle_)
+    return;
+  if (!this->got_power_)
+    this->power_on_ = false;
+  this->driving_ = this->power_on_ && (this->gear_ == 2 || this->gear_ == 4 || this->gear_ == 5 || this->gear_ == 7 ||
+                                       std::fabs(this->speed_) > 1.0f);
+  if (this->cycle_replies_ > 0) {
+    this->quiet_cycles_ = 0;
+    return;
   }
-  this->send_request_(*req);
+  ESP_LOGD(TAG, "Cycle %u: no answers (car off?)", (unsigned) this->cycle_);
+  this->power_on_ = this->dc_ = this->driving_ = false;
+  if (++this->quiet_cycles_ >= QUIET_CYCLES && !this->sleeping_ && !this->tx_blocked_) {
+    // never keep talking into a bus that does not answer: it could keep units awake
+    this->sleeping_ = true;
+    this->heard_ = false;
+    this->sleep_since_ = millis();
+    ESP_LOGI(TAG, "No answers in %u cycles - sending stops until CAN traffic is heard", (unsigned) QUIET_CYCLES);
+  }
+}
+
+// --------------------------------------------------------- transmit lock
+// With CAN-High and CAN-Low swapped (or a bus nobody acknowledges) the controller would repeat its
+// frame endlessly. The watchdog aborts that within ~100 ms. Before the first answer of a start this
+// sets the transmit lock for the rest of the start; after FAIL_BOOTS_LIMIT such starts in a row it
+// stays on until "Sendesperre aufheben" is pressed. Listening (and the TF card log) goes on.
+void LeafObd::check_bus_(uint32_t now) {
+  if (this->tx_blocked_ || now - this->last_bus_check_ < 10)
+    return;
+  this->last_bus_check_ = now;
+  bool bus_off = false, stuck = false;
+  uint8_t tec = 0;
+#ifdef LEAF_OBD_HAS_TWAI
+  twai_status_info_t s;
+  if (twai_get_status_info(&s) != ESP_OK)
+    return;
+  bus_off = s.state == TWAI_STATE_BUS_OFF || s.state == TWAI_STATE_RECOVERING;
+  tec = s.tx_error_counter;
+  stuck = s.msgs_to_tx > 0;
+#else
+  const canbus::CanStatus s = this->bus_->get_status();
+  bus_off = s.bus_off;
+  tec = s.tx_error_counter;
+#endif
+  if (stuck) {
+    if (this->stuck_since_ == 0)
+      this->stuck_since_ = now | 1;
+  } else {
+    this->stuck_since_ = 0;
+  }
+  const bool rising = tec > this->last_tec_ && tec >= TEC_LIMIT;
+  this->last_tec_ = tec;
+  const bool hung = this->stuck_since_ != 0 && now - this->stuck_since_ >= STUCK_TX_MS;
+  if (!bus_off && !hung && !rising)
+    return;
+  const char *why = bus_off ? "bus-off" : (hung ? "nobody acknowledges" : "error counter");
+  this->abort_tx_();
+  this->stuck_since_ = 0;
+  if (!this->any_reply_) {
+    this->trip_tx_block_(why);
+  } else if (!this->sleeping_) {
+    this->sleeping_ = true;
+    this->heard_ = false;
+    this->sleep_since_ = now;
+    ESP_LOGW(TAG, "CAN fault after answers (%s) - sending pauses until traffic is heard", why);
+  }
+}
+
+void LeafObd::abort_tx_() {
+#ifdef LEAF_OBD_HAS_TWAI
+  // stop + start drops the frame the controller keeps repeating and empties the queue
+  if (twai_stop() == ESP_OK) {
+    twai_start();
+  } else {
+    twai_clear_transmit_queue();
+  }
+#endif
+}
+
+void LeafObd::trip_tx_block_(const char *why) {
+  this->tx_blocked_ = true;
+  if (this->fail_boots_ < 255)
+    this->fail_boots_++;
+  this->pref_.save(&this->fail_boots_);
+  global_preferences->sync();
+  ESP_LOGE(TAG, "Transmit lock: %s before any answer (start %u of %u) - check CAN-High/Low wiring", why,
+           (unsigned) this->fail_boots_, (unsigned) FAIL_BOOTS_LIMIT);
+}
+
+void LeafObd::clear_tx_block() {
+  this->fail_boots_ = 0;
+  this->pref_.save(&this->fail_boots_);
+  global_preferences->sync();
+  this->tx_blocked_ = false;
+  this->sleeping_ = false;
+  this->quiet_cycles_ = 0;
+  this->stuck_since_ = 0;
+  this->last_tec_ = 0;
+  this->last_full_ = millis() - this->interval_;
+  ESP_LOGI(TAG, "Transmit lock cleared");
 }
 
 // ---------------------------------------------------------------- ISO-TP
-void LeafObd::send_request_(const Request &req) {
+void LeafObd::send_request_(const Request &req, Target target) {
   uint8_t data[8] = {0};
   uint8_t payload[7];
   size_t n = hex_to_bytes(req.hex, payload, sizeof(payload));
   data[0] = n;
   memcpy(data + 1, payload, n);
   this->active_ = &req;
+  this->target_ = target;
   this->rx_buf_.clear();
   this->rx_expected_ = 0;
   this->rx_seq_ = 0;
   this->rx_done_ = false;
   this->rx_failed_ = false;
   this->sent_at_ = millis();
-  this->bus_->send_data(req.tx, false, false, data, sizeof(data));
+  this->send_frame_(req.tx, data, sizeof(data));
+}
+
+void LeafObd::send_frame_(uint16_t id, const uint8_t *data, uint8_t len) {
+  if (this->tx_blocked_)
+    return;
+  this->bus_->send_data(id, false, false, data, len);
+#ifdef USE_LEAF_OBD_SD
+  this->sd_log_(id, false, data, len);
+#endif
 }
 
 void LeafObd::note_broadcast_(const canbus::CanFrame &frame) {
@@ -264,6 +510,11 @@ void LeafObd::note_broadcast_(const canbus::CanFrame &frame) {
 }
 
 void LeafObd::on_frame_(const canbus::CanFrame &frame) {
+#ifdef USE_LEAF_OBD_SD
+  this->sd_log_(frame.can_id, frame.use_extended_id, frame.data, frame.payload_length());
+#endif
+  if (this->sleeping_ && this->active_ == nullptr)
+    this->heard_ = true;
   if (!frame.use_extended_id && (frame.can_id < 0x700 || frame.can_id > 0x7FF))
     this->note_broadcast_(frame);
   const Request *req = this->active_;
@@ -280,7 +531,7 @@ void LeafObd::on_frame_(const canbus::CanFrame &frame) {
     if (n == 0 || n > len - 1)
       return;
     if (n >= 3 && d[1] == 0x7F && d[3] == 0x78)
-      return;  // response pending – keep waiting
+      return;  // response pending - keep waiting
     this->rx_buf_.assign(d + 1, d + 1 + n);
     this->rx_done_ = true;
   } else if (pci == 1) {  // first frame
@@ -288,7 +539,7 @@ void LeafObd::on_frame_(const canbus::CanFrame &frame) {
     this->rx_buf_.assign(d + 2, d + len);
     this->rx_seq_ = 1;
     uint8_t fc[8] = {0x30, 0x00, 0x00, 0, 0, 0, 0, 0};  // continue, no block limit, no gap
-    this->bus_->send_data(req->tx, false, false, fc, sizeof(fc));
+    this->send_frame_(req->tx, fc, sizeof(fc));
   } else if (pci == 2) {  // consecutive frame
     if (this->rx_expected_ == 0)
       return;
@@ -307,20 +558,51 @@ void LeafObd::on_frame_(const canbus::CanFrame &frame) {
 
 void LeafObd::finish_request_(bool ok) {
   const Request *req = this->active_;
+  const Target target = this->target_;
   this->active_ = nullptr;
+  const bool got = ok && req != nullptr && !this->rx_buf_.empty();
+  if (got && !this->any_reply_) {
+    this->any_reply_ = true;  // wiring proven: CAN-High/Low are right
+    if (this->fail_boots_ != 0) {
+      this->fail_boots_ = 0;
+      this->pref_.save(&this->fail_boots_);
+      global_preferences->sync();
+    }
+  }
+  if (target == Target::WATCH) {
+    if (got) {
+      this->on_watch_reply_(millis());
+    } else {
+      this->power_on_ = false;  // LBC silent: wait for the next cycle
+    }
+    return;
+  }
+  if (target == Target::CAPTURE) {
+    if (!got || this->rx_buf_[0] == 0x7F) {
+      this->extra_.clear();
+      this->extra_pos_ = 0;
+      this->cap_record_.clear();
+      return;
+    }
+    // first 21 01 (trigger) is already in the record, then 21 02 and a second 21 01
+    this->cap_record_ += fmt(",\"%03X:%s%s\":\"", req->tx, req->hex, req == &REQ_PACK ? "b" : "");
+    hex_append(this->cap_record_, this->rx_buf_.data(), this->rx_buf_.size());
+    this->cap_record_ += "\"";
+    if (this->extra_pos_ >= this->extra_.size())
+      this->finish_capture_();
+    return;
+  }
   if (!ok && req != nullptr && this->rx_buf_.empty() && this->rx_expected_ == 0)
     this->silent_.push_back(req->tx);
-  if (!ok || req == nullptr || this->rx_buf_.empty())
+  if (!got)
     return;
+  this->cycle_replies_++;
+  this->note_state_(*req);
   // keep each record inside one flash sector: close it and continue in a new one
   if (this->record_.size() + this->rx_buf_.size() * 2 + 24 > 3800 && this->record_has_values_) {
     this->record_ += "}}";
     this->storage_append_(this->record_);
-    uint32_t ts = 0;
-    if (this->clock_ != nullptr && this->clock_->now().is_valid())
-      ts = this->clock_->now().timestamp;
-    this->record_ = fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_,
-                                (unsigned) ts, (unsigned) this->cycle_, this->scan_cycle_ ? "scan" : "zyklus");
+    this->record_ = this->record_head_(this->scan_cycle_ ? "scan" : (this->fast_cycle_ ? "schnell" : "zyklus"));
     this->record_has_values_ = false;
   }
   // key "79B:2101", value = whole reply incl. SID (61 01 ... / 7F ...)
@@ -330,6 +612,59 @@ void LeafObd::finish_request_(bool ok) {
   hex_append(this->record_, this->rx_buf_.data(), this->rx_buf_.size());
   this->record_ += "\"";
   this->record_has_values_ = true;
+}
+
+// car state from the replies of a cycle: decides tyre polling, DC fast cycles and the load watch
+void LeafObd::note_state_(const Request &req) {
+  const auto &b = this->rx_buf_;
+  if (req.tx != 0x797 || !is_reply_to(b, req))
+    return;
+  if (strcmp(req.hex, "221304") == 0) {
+    this->power_on_ = b[3] & 0x80;
+    this->got_power_ = true;
+  } else if (strcmp(req.hex, "22114E") == 0) {
+    const bool dc = b[3] == 3;
+    if (dc != this->dc_)
+      ESP_LOGI(TAG, "DC fast charging %s", dc ? "started" : "ended");
+    this->dc_ = dc;
+  } else if (strcmp(req.hex, "221156") == 0) {
+    this->gear_ = b[3];
+  } else if (strcmp(req.hex, "22121A") == 0 && b.size() >= 5) {
+    this->speed_ = (int16_t) ((b[3] << 8) | b[4]) * 0.1f;
+  }
+}
+
+// --------------------------------------------------------- load capture
+// Between cycles the pack current is read once a second while the car is on. On a strong
+// discharge (default 120 A) the 96 cell voltages are read right away, framed by two current
+// readings, and stored as a record of kind "last". Home Assistant compares them with the cells
+// at rest: spread under load, weakest cell, resistance per cell.
+void LeafObd::on_watch_reply_(uint32_t now) {
+  float amps, volts;
+  if (!pack_iv(this->rx_buf_, amps, volts))
+    return;
+  if (-amps < this->load_threshold_ || now - this->last_capture_ < CAPTURE_GAP_MS || this->part_ == nullptr)
+    return;
+  this->last_capture_ = now;
+  this->cap_record_ = this->record_head_("last");
+  this->cap_record_ += "\"79B:2101\":\"";
+  hex_append(this->cap_record_, this->rx_buf_.data(), this->rx_buf_.size());
+  this->cap_record_ += "\"";
+  this->extra_ = {&REQ_CELLS, &REQ_PACK};
+  this->extra_pos_ = 0;
+  ESP_LOGD(TAG, "Load %.0f A at %.1f V - reading the cells", -amps, volts);
+}
+
+void LeafObd::finish_capture_() {
+  this->cap_record_ += "}}";
+  if (this->storage_append_(this->cap_record_)) {
+    this->captures_++;
+  } else {
+    ESP_LOGW(TAG, "Load capture could not be stored");
+  }
+  this->cap_record_.clear();
+  this->extra_.clear();
+  this->extra_pos_ = 0;
 }
 
 // ---------------------------------------------------------------- storage
@@ -455,6 +790,206 @@ void LeafObd::mark_sent() {
   this->scan_pos_ = this->current_next_;
   this->has_current_ = false;
 }
+
+#ifdef USE_LEAF_OBD_SD
+// ------------------------------------------------------- TF card raw log
+// Every frame heard and sent, in candump log format: "(1766400000.123456) can0 79B#0221010000000000".
+// The main loop fills one of two buffers; a background task writes the other one to the card.
+// Files CAN00001.LOG ... rotate at 32 MB; the oldest go when less than 64 MB are free.
+static constexpr size_t SD_BUF = 8192;
+static constexpr uint32_t SD_FILE_MAX = 32u * 1024 * 1024;
+static constexpr uint64_t SD_MIN_FREE = 64ull * 1024 * 1024;
+static constexpr uint32_t SD_HANDOVER_MS = 2000;
+static const char *const SD_ROOT = "/sd";
+
+void LeafObd::sd_setup_() {
+  this->sd_buf_[0] = static_cast<char *>(malloc(SD_BUF));
+  this->sd_buf_[1] = static_cast<char *>(malloc(SD_BUF));
+  if (this->sd_buf_[0] == nullptr || this->sd_buf_[1] == nullptr) {
+    this->sd_state_ = 2;
+    ESP_LOGE(TAG, "SD: no memory for buffers");
+    return;
+  }
+  if (this->clock_ != nullptr) {
+    auto t = this->clock_->now();
+    if (t.is_valid())
+      this->sd_epoch_us_ = (int64_t) t.timestamp * 1000000LL - esp_timer_get_time();
+  }
+  if (xTaskCreate(LeafObd::sd_task_, "leaf_sd", 6144, this, 1, &this->sd_task_handle_) != pdPASS) {
+    this->sd_state_ = 2;
+    ESP_LOGE(TAG, "SD: writer task could not start");
+  }
+}
+
+void LeafObd::sd_log_(uint32_t id, bool ext, const uint8_t *data, uint8_t len) {
+  if (this->sd_state_ == 2 || this->sd_buf_[0] == nullptr)
+    return;
+  const uint8_t a = this->sd_active_;
+  size_t &n = this->sd_len_[a];
+  if (n + 64 > SD_BUF) {
+    this->sd_dropped_++;
+    return;
+  }
+  const int64_t t = esp_timer_get_time() + this->sd_epoch_us_;
+  char *p = this->sd_buf_[a] + n;
+  int w = snprintf(p, 64, ext ? "(%lld.%06lld) can0 %08" PRIX32 "#" : "(%lld.%06lld) can0 %03" PRIX32 "#",
+                   (long long) (t / 1000000), (long long) (t % 1000000), id);
+  if (w <= 0 || w > 40)
+    return;
+  len = std::min<uint8_t>(len, 8);
+  for (uint8_t i = 0; i < len; i++) {
+    p[w++] = HEX_DIGITS[data[i] >> 4];
+    p[w++] = HEX_DIGITS[data[i] & 0x0F];
+  }
+  p[w++] = '\n';
+  n += w;
+  this->sd_frames_++;
+}
+
+void LeafObd::sd_handover_(uint32_t now) {
+  if (this->sd_epoch_us_ == 0 && this->clock_ != nullptr && now - this->sd_last_handover_ >= SD_HANDOVER_MS) {
+    auto t = this->clock_->now();  // clock set later (e.g. by Home Assistant): absolute times from now on
+    if (t.is_valid())
+      this->sd_epoch_us_ = (int64_t) t.timestamp * 1000000LL - esp_timer_get_time();
+  }
+  if (this->sd_state_ != 1 || this->sd_busy_)
+    return;
+  const uint8_t a = this->sd_active_;
+  const size_t len = this->sd_len_[a];
+  if (len == 0 || (len < SD_BUF * 3 / 4 && now - this->sd_last_handover_ < SD_HANDOVER_MS))
+    return;
+  this->sd_last_handover_ = now;
+  this->sd_active_ = a ^ 1;
+  this->sd_busy_ = true;
+  xTaskNotify(this->sd_task_handle_, a, eSetValueWithOverwrite);
+}
+
+static uint32_t sd_log_number(const char *name) {
+  // CAN00001.LOG -> 1, anything else -> 0
+  if (strlen(name) != 12 || strncasecmp(name, "CAN", 3) != 0 || strcasecmp(name + 8, ".LOG") != 0)
+    return 0;
+  uint32_t n = 0;
+  for (int i = 3; i < 8; i++) {
+    if (name[i] < '0' || name[i] > '9')
+      return 0;
+    n = n * 10 + (name[i] - '0');
+  }
+  return n;
+}
+
+static void sd_log_range(uint32_t &lowest, uint32_t &highest) {
+  lowest = highest = 0;
+  DIR *dir = opendir(SD_ROOT);
+  if (dir == nullptr)
+    return;
+  struct dirent *e;
+  while ((e = readdir(dir)) != nullptr) {
+    uint32_t n = sd_log_number(e->d_name);
+    if (n == 0)
+      continue;
+    if (lowest == 0 || n < lowest)
+      lowest = n;
+    highest = std::max(highest, n);
+  }
+  closedir(dir);
+}
+
+bool LeafObd::sd_open_next_() {
+  char name[32];
+  if (this->sd_file_ != nullptr) {
+    fflush(this->sd_file_);
+    fsync(fileno(this->sd_file_));
+    fclose(this->sd_file_);
+    this->sd_file_ = nullptr;
+  }
+  uint32_t lowest, highest;
+  sd_log_range(lowest, highest);
+  uint64_t total = 0, free_bytes = 0;
+  for (int guard = 0; guard < 64 && lowest != 0 && lowest <= highest; guard++) {
+    if (esp_vfs_fat_info(SD_ROOT, &total, &free_bytes) != ESP_OK || free_bytes >= SD_MIN_FREE)
+      break;
+    snprintf(name, sizeof(name), "%s/CAN%05u.LOG", SD_ROOT, (unsigned) lowest);
+    unlink(name);  // card nearly full: the oldest log goes
+    lowest++;
+  }
+  this->sd_file_no_ = highest >= 99999 ? 1 : highest + 1;
+  snprintf(name, sizeof(name), "%s/CAN%05u.LOG", SD_ROOT, (unsigned) this->sd_file_no_);
+  this->sd_file_ = fopen(name, "a");
+  this->sd_file_bytes_ = 0;
+  if (this->sd_file_ == nullptr) {
+    ESP_LOGE(TAG, "SD: %s cannot be opened", name);
+    return false;
+  }
+  ESP_LOGI(TAG, "SD: writing %s", name);
+  return true;
+}
+
+void LeafObd::sd_task_(void *arg) {
+  auto *self = static_cast<LeafObd *>(arg);
+  spi_bus_config_t bus = {};
+  bus.mosi_io_num = GPIO_NUM_15;
+  bus.miso_io_num = GPIO_NUM_2;
+  bus.sclk_io_num = GPIO_NUM_14;
+  bus.quadwp_io_num = -1;
+  bus.quadhd_io_num = -1;
+  bus.max_transfer_sz = 4096;
+  sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+  host.max_freq_khz = 20000;
+  gpio_set_pull_mode(GPIO_NUM_2, GPIO_PULLUP_ONLY);
+  esp_err_t err = spi_bus_initialize(static_cast<spi_host_device_t>(host.slot), &bus, SPI_DMA_CH_AUTO);
+  if (err == ESP_OK) {
+    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot.gpio_cs = GPIO_NUM_13;
+    slot.host_id = static_cast<spi_host_device_t>(host.slot);
+    esp_vfs_fat_sdmmc_mount_config_t mount = {};
+    mount.format_if_mount_failed = false;  // never format: the card may hold other files
+    mount.max_files = 2;
+    mount.allocation_unit_size = 16 * 1024;
+    sdmmc_card_t *card = nullptr;
+    err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
+  }
+  if (err != ESP_OK || !self->sd_open_next_()) {
+    ESP_LOGW(TAG, "SD: no usable TF card (%s) - raw CAN log off", esp_err_to_name(err));
+    self->sd_state_ = 2;
+    vTaskDelete(nullptr);
+    return;
+  }
+  self->sd_state_ = 1;
+  uint32_t last_sync = millis();
+  for (;;) {
+    uint32_t idx = 0;
+    if (xTaskNotifyWait(0, UINT32_MAX, &idx, pdMS_TO_TICKS(1000)) != pdTRUE)
+      continue;
+    idx &= 1;
+    const size_t len = self->sd_len_[idx];
+    bool ok = true;
+    if (self->sd_file_bytes_ + len > SD_FILE_MAX)
+      ok = self->sd_open_next_();
+    if (ok && len > 0) {
+      ok = fwrite(self->sd_buf_[idx], 1, len, self->sd_file_) == len;
+      self->sd_file_bytes_ += len;
+      fflush(self->sd_file_);
+      if (ok && millis() - last_sync >= 5000) {
+        fsync(fileno(self->sd_file_));  // power goes with the ignition: keep the directory entry current
+        last_sync = millis();
+      }
+    }
+    self->sd_len_[idx] = 0;
+    if (!ok) {
+      ESP_LOGE(TAG, "SD: write failed - raw CAN log off");
+      self->sd_state_ = 2;
+      if (self->sd_file_ != nullptr) {
+        fclose(self->sd_file_);
+        self->sd_file_ = nullptr;
+      }
+      self->sd_busy_ = false;
+      vTaskDelete(nullptr);
+      return;
+    }
+    self->sd_busy_ = false;
+  }
+}
+#endif
 
 }  // namespace leaf_obd
 }  // namespace esphome

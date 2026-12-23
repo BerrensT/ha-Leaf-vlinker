@@ -5,13 +5,29 @@ flash ring buffer and sends the raw replies to Home Assistant (event
 esphome.leaf_obd_record) as soon as the API is connected. Decoding happens in the Home Assistant integration leaf_vlinker.
 The board is powered from OBD pin 8 (switched +12 V), so it only runs while the
 car is switched on and can never wake it.
+
+Extras: tyre pressures every cycle while driving, short cycles while DC fast
+charging, cell voltages under load (records of kind "last"), a transmit lock
+after CAN faults (e.g. CAN-High/Low swapped) and, optionally, every CAN frame
+in candump format on the TF card.
 """
 
 import esphome.codegen as cg
 from esphome.components import canbus, time
-from esphome.components.esp32 import add_partition
+from esphome.components.esp32 import add_partition, include_builtin_idf_component
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_TIME_ID
+
+try:  # ESPHome 2026.12+: also sets the FATFS/VFS options
+    from esphome.components.esp32 import require_fatfs, require_vfs_dir
+except ImportError:  # older releases: including the IDF component is enough
+
+    def require_fatfs():
+        include_builtin_idf_component("fatfs")
+
+    def require_vfs_dir():
+        pass
+
 
 CODEOWNERS = ["@BerrensT"]
 DEPENDENCIES = ["canbus"]
@@ -21,6 +37,9 @@ CONF_CANBUS_ID = "canbus_id"
 CONF_INTERVAL = "poll_interval"
 CONF_PARTITION = "partition"
 CONF_PARTITION_SIZE = "partition_size"
+CONF_FAST_INTERVAL = "fast_interval"
+CONF_LOAD_THRESHOLD = "load_threshold"
+CONF_SD_CARD = "sd_card"
 
 leaf_obd_ns = cg.esphome_ns.namespace("leaf_obd")
 LeafObd = leaf_obd_ns.class_("LeafObd", cg.Component)
@@ -33,6 +52,15 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_INTERVAL, default="60s"): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_PARTITION, default="leaflog"): cv.string_strict,
         cv.Optional(CONF_PARTITION_SIZE, default=0xC0000): cv.int_range(min=0x10000, max=0x200000),
+        # short cycles (state, 21 01, 21 03, 21 04) while the car DC fast charges
+        cv.Optional(CONF_FAST_INTERVAL, default="15s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(seconds=5)),
+        ),
+        # discharge current (A) from which the 96 cells are read under load
+        cv.Optional(CONF_LOAD_THRESHOLD, default=120): cv.float_range(min=30, max=400),
+        # raw CAN log on the TF card (SPI: SCLK 14, MISO 2, MOSI 15, CS 13 on the T-CAN485)
+        cv.Optional(CONF_SD_CARD, default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -47,5 +75,14 @@ async def to_code(config):
         cg.add(var.set_time(clock))
     cg.add(var.set_interval(config[CONF_INTERVAL]))
     cg.add(var.set_partition(config[CONF_PARTITION]))
+    cg.add(var.set_fast_interval(config[CONF_FAST_INTERVAL]))
+    cg.add(var.set_load_threshold(config[CONF_LOAD_THRESHOLD]))
+    if config[CONF_SD_CARD]:
+        cg.add(var.set_sd_card(True))
+        cg.add_define("USE_LEAF_OBD_SD")
+        require_fatfs()
+        require_vfs_dir()
+        for name in ("sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi", "wear_levelling"):
+            include_builtin_idf_component(name)
     # raw flash ring buffer for the records while the car is away from Wi-Fi
     add_partition(config[CONF_PARTITION], "data", "undefined", config[CONF_PARTITION_SIZE] & ~0xFFF)

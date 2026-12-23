@@ -5,6 +5,12 @@
 esphome:
   name: leaf-obd
   friendly_name: Leaf OBD
+  on_boot:
+    priority: 200
+    then:
+      # Uhrzeit aus der DS3231 holen – unterwegs gibt es keine andere Zeitquelle
+      - ds1307.read_time:
+          id: rtc
 
 esp32:
   variant: esp32
@@ -51,6 +57,8 @@ canbus:
     rx_pin: GPIO26
     can_id: 0x7DF
     bit_rate: 500KBPS
+    rx_queue_len: 256  # lange Antworten (96 Zellen = 29 Frames) und der SD-Mitschnitt
+    tx_queue_len: 8
 
 # Echtzeituhr DS3231 (DS1307-kompatibel) an GPIO32/33, wird zu Hause von HA gestellt
 i2c:
@@ -73,6 +81,9 @@ leaf_obd:
   canbus_id: can
   time_id: rtc
   poll_interval: 60s
+  fast_interval: 15s    # beim DC-Schnellladen
+  load_threshold: 120   # A Entladestrom, ab dem die Zellen unter Last gelesen werden
+  sd_card: true         # alle CAN-Frames auf die microSD (ohne Karte: einfach aus)
 
 # Gepufferte Datensätze an HA senden, sobald die Verbindung steht
 interval:
@@ -95,6 +106,29 @@ interval:
                               payload: !lambda return id(leaf).current_record();
                         - lambda: id(leaf).mark_sent();
 
+binary_sensor:
+  - platform: status
+    name: Verbunden
+  - platform: template
+    name: Sendesperre
+    icon: mdi:car-off
+    device_class: problem
+    entity_category: diagnostic
+    lambda: return id(leaf).tx_blocked();
+
+text_sensor:
+  - platform: template
+    name: SD-Karte
+    icon: mdi:micro-sd
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      switch (id(leaf).sd_state()) {
+        case 1: return std::string("schreibt");
+        case 2: return std::string("fehlt oder Fehler");
+        default: return std::string("aus");
+      }
+
 sensor:
   - platform: template
     name: Datensätze im Puffer
@@ -114,6 +148,12 @@ button:
     icon: mdi:car-wrench
     on_press:
       - lambda: id(leaf).request_scan();
+  - platform: template
+    name: Sendesperre aufheben
+    icon: mdi:lock-open-variant
+    entity_category: config
+    on_press:
+      - lambda: id(leaf).clear_tx_block();
   - platform: restart
     name: Neustart
     entity_category: diagnostic
