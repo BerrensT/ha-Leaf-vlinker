@@ -1,8 +1,10 @@
 """ESPHome external component: Nissan Leaf OBD logger (read-only).
 
 Polls the Leaf's diagnostic requests over CAN (ISO-TP), keeps every cycle on the
-TF card (sd_card: true; without a usable card in a flash ring buffer) and sends the raw replies to Home Assistant (event
-esphome.leaf_obd_record) as soon as the API is connected. Decoding happens in the Home Assistant integration leaf_vlinker.
+TF card (sd_card: true; without a usable card in a flash ring buffer) and sends the
+raw replies to Home Assistant (event esphome.leaf_obd_record) while the API is
+connected. A record is removed only after the integration leaf_vlinker, which does
+the decoding, confirmed it through the API action "record_ack" (see leaf-obd.yaml).
 The board is powered from OBD pin 8 (switched +12 V), so it only runs while the
 car is switched on and can never wake it.
 
@@ -10,16 +12,24 @@ Extras: tyre pressures every cycle while driving, short cycles while DC fast
 charging, cell voltages under load (records of kind "last"), driving-style
 counters (key "f" of the cycle records), a transmit lock after CAN faults
 (e.g. CAN-High/Low swapped), optionally every CAN frame in candump format on
-the TF card, 12 V values of a Victron SmartShunt (key "v", fed from YAML with
-set_12v_voltage/current/soc) and, with upload_url, live upload over a phone hotspot: HTTPS POST
+the TF card, 12 V values of a Victron SmartShunt (key "v", Bluetooth without the
+Bluedroid stack) and, with upload_url, live upload over a phone hotspot: HTTPS POST
 of each record to a Home Assistant webhook while the API is not connected.
 """
 
 import esphome.codegen as cg
 from esphome.components import canbus, time
-from esphome.components.esp32 import add_partition, include_builtin_idf_component
+from esphome.components.esp32 import (
+    add_idf_sdkconfig_option,
+    add_partition,
+    include_builtin_idf_component,
+    request_bluetooth,
+    request_software_coexistence,
+)
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_MAC_ADDRESS, CONF_TIME_ID
+from esphome.const import CONF_ID, CONF_MAC_ADDRESS, CONF_POWER_SAVE_MODE, CONF_TIME_ID, CONF_WIFI
+from esphome.core import CORE
+import esphome.final_validate as fv
 
 try:  # HTTPS client + root certificates (ESPHome 2026.x)
     from esphome.components.esp32 import request_http_client, require_certificate_bundle
@@ -57,7 +67,7 @@ CONF_SD_CARD = "sd_card"
 CONF_UPLOAD_URL = "upload_url"
 CONF_VICTRON = "victron"
 CONF_BINDKEY = "bindkey"
-CONF_ESP32_BLE_ID = "esp32_ble_id"
+CONF_HOME_SSID = "home_ssid"
 
 
 def _bindkey(value):
@@ -65,20 +75,6 @@ def _bindkey(value):
     if len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
         raise cv.Invalid("bindkey must be 32 hex characters")
     return value
-
-
-def _victron_schema(value):
-    # imported here: esp32_ble_tracker is only needed when a Victron shunt is configured
-    from esphome.components import esp32_ble_tracker
-
-    return cv.Schema(
-        {
-            cv.GenerateID(): cv.declare_id(LeafVictron),
-            cv.GenerateID(CONF_ESP32_BLE_ID): cv.use_id(esp32_ble_tracker.ESP32BLETracker),
-            cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
-            cv.Required(CONF_BINDKEY): _bindkey,
-        }
-    )(value)
 
 
 def _https_url(value):
@@ -111,10 +107,36 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_SD_CARD, default=False): cv.boolean,
         # https://<nabu casa address>/api/webhook/<id>: records go there while the API is not connected
         cv.Optional(CONF_UPLOAD_URL): _https_url,
-        # Victron SmartShunt at the 12 V battery: BLE instant readout (needs esp32_ble_tracker)
-        cv.Optional(CONF_VICTRON): _victron_schema,
+        # name of the Wi-Fi at home: there the records wait for the API and never take the webhook
+        cv.Optional(CONF_HOME_SSID): cv.string_strict,
+        # Victron SmartShunt at the 12 V battery: BLE instant readout, listen only
+        cv.Optional(CONF_VICTRON): cv.Schema(
+            {
+                cv.GenerateID(): cv.declare_id(LeafVictron),
+                cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+                cv.Required(CONF_BINDKEY): _bindkey,
+            }
+        ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
+
+
+def _final_validate(config):
+    if CONF_VICTRON not in config:
+        return config
+    full = fv.full_config.get()
+    if "esp32_ble" in full:
+        raise cv.Invalid(
+            "victron: talks to the Bluetooth controller directly and cannot share it - "
+            "please remove esp32_ble_tracker / esp32_ble"
+        )
+    # Wi-Fi and Bluetooth share one radio: without modem sleep the Wi-Fi driver of the ESP32 aborts
+    if str(full.get(CONF_WIFI, {}).get(CONF_POWER_SAVE_MODE, "")).upper() == "NONE":
+        raise cv.Invalid("victron: needs wifi: power_save_mode: light (Bluetooth and Wi-Fi share the radio)")
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
@@ -136,19 +158,40 @@ async def to_code(config):
         require_vfs_dir()
         for name in ("sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi", "wear_levelling", "nvs_flash"):
             include_builtin_idf_component(name)
+        # SD cards have 512-byte sectors: with the default of 4096 every file slot costs 4 kB of RAM
+        add_idf_sdkconfig_option("CONFIG_FATFS_SECTOR_512", True)
+        add_idf_sdkconfig_option("CONFIG_FATFS_SECTOR_4096", False)
+        # only 8.3 names are used (CAN00001.LOG, LEAFQ/Q0000001.REC)
+        add_idf_sdkconfig_option("CONFIG_FATFS_LFN_NONE", True)
+        add_idf_sdkconfig_option("CONFIG_FATFS_LFN_STACK", False)
+        add_idf_sdkconfig_option("CONFIG_FATFS_VOLUME_COUNT", 1)
     if CONF_UPLOAD_URL in config:
         cg.add(var.set_upload_url(config[CONF_UPLOAD_URL]))
+        if CONF_HOME_SSID in config:
+            cg.add(var.set_home_ssid(config[CONF_HOME_SSID]))
         cg.add_define("USE_LEAF_OBD_UPLOAD")
         request_http_client()
         require_certificate_bundle()
+    if "api" in CORE.config:
+        cg.add_define("USE_API_HOMEASSISTANT_SERVICES")  # sends the records as Home Assistant events
     if CONF_VICTRON in config:
-        from esphome.components import esp32_ble_tracker
-
         conf = config[CONF_VICTRON]
         cg.add_define("USE_LEAF_OBD_VICTRON")
         vic = cg.new_Pvariable(conf[CONF_ID])
         await cg.register_component(vic, conf)
-        await esp32_ble_tracker.register_ble_device(vic, conf)
+        # Bluetooth controller only, no host stack (Bluedroid costs about 230 kB flash and 50 kB RAM)
+        request_bluetooth()
+        if CONF_WIFI in CORE.config:
+            request_software_coexistence()
+        for name, value in {
+            "CONFIG_BT_BLUEDROID_ENABLED": False,
+            "CONFIG_BT_CONTROLLER_ONLY": True,
+            "CONFIG_BTDM_CTRL_MODE_BLE_ONLY": True,
+            "CONFIG_BTDM_CTRL_BLE_MAX_CONN": 1,
+            "CONFIG_BTDM_BLE_SCAN_DUPL": False,
+            "CONFIG_BTDM_BLE_ADV_REPORT_FLOW_CTRL_SUPP": False,
+        }.items():
+            add_idf_sdkconfig_option(name, value)
         cg.add(vic.set_parent(var))
         cg.add(vic.set_address(conf[CONF_MAC_ADDRESS].as_hex))
         key = bytes.fromhex(conf[CONF_BINDKEY])

@@ -624,14 +624,32 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ------------------------------------------------------- ESPHome logger
     @callback
+    def _confirm_esp_record(self, event: Event, rec: Any) -> None:
+        """Tell the logger that this record arrived; until then it keeps it and sends it again."""
+        action = str(event.data.get("ack") or "")
+        if not action.endswith("_record_ack") or not self.hass.services.has_service("esphome", action):
+            return
+        seq = rec.get("s") if isinstance(rec, dict) else None
+        self.hass.async_create_task(self._call_record_ack(action, seq if isinstance(seq, int) else 0))
+
+    async def _call_record_ack(self, action: str, seq: int) -> None:
+        try:
+            await self.hass.services.async_call("esphome", action, {"seq": seq})
+        except Exception as err:  # noqa: BLE001 - connection just went away: the logger sends the record again
+            _LOGGER.debug("Empfangsbestätigung an den ESP nicht möglich: %s", err)
+
+    @callback
     def _on_esp_record(self, event: Event) -> None:
+        rec: Any = None
         try:
             rec = json.loads(event.data.get("payload") or "{}")
             replies = rec.get("r") or {}
             values, units = leaf.decode_record(replies)
         except (ValueError, TypeError, AttributeError) as err:
             _LOGGER.warning("ESP-Datensatz unlesbar: %s", err)
+            self._confirm_esp_record(event, rec)  # sending it again would not help
             return
+        self._confirm_esp_record(event, rec)
         key = (rec.get("s"), rec.get("c"), rec.get("t"))
         if isinstance(key[0], int):
             if key in self._esp_seen:

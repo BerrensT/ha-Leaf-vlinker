@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include <esp_heap_caps.h>
 #include <esp_timer.h>
 
 #if __has_include(<driver/twai.h>)
@@ -33,9 +34,12 @@
 #ifdef USE_LEAF_OBD_UPLOAD
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
-#ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
 #endif
+
+#ifdef USE_API_HOMEASSISTANT_SERVICES
+#include "esphome/components/api/api_server.h"
+#include "esphome/core/application.h"
 #endif
 
 namespace esphome {
@@ -56,10 +60,18 @@ static constexpr float HARD_REGEN_KW = 25.0f;   // regeneration above this count
 static constexpr float REGEN_REARM_KW = 10.0f;
 static constexpr uint32_t STYLE_MAX_STEP_MS = 2000;  // longer gaps (cycles in between) count as 2 s
 static constexpr uint32_t V12_MAX_AGE_MS = 120000;  // Victron values older than this are not sent
-static constexpr size_t SDQ_LINE = 4200;  // read buffer for one record line on the TF card (records < 4 kB)
+static constexpr size_t RECORD_SOFT_MAX = 3800;  // a cycle record is closed and continued in a new one from here
+static constexpr size_t REPLY_MAX = 1883;        // longest single reply kept (its hex text must fit into a record)
+static constexpr size_t SDQ_LINE = 4200;         // longest record line on the TF card (records < 4 kB)
+// sending to Home Assistant
+static constexpr uint32_t SEND_EVERY_MS = 50, SEND_REFUSED_MS = 500;
+static constexpr uint32_t ACK_TIMEOUT_MS = 5000;  // times the number of tries: 5, 10, 15 ... s
+static constexpr uint8_t ACK_TRIES = 8;           // then the record counts as sent (Home Assistant without record_ack)
+static constexpr uint8_t FAULT_BITS = 0xAF;       // status bits of a fault code that mean "failed" (as in Home Assistant)
 // hotspot upload
 static constexpr uint8_t UP_IDLE = 0, UP_QUEUED = 1, UP_OK = 2, UP_FAILED = 3;
 static constexpr uint32_t UP_TIMEOUT_MS = 10000;
+static constexpr uint32_t UP_IDLE_CLOSE_MS = 70000;  // no record for this long: close the TLS connection (~40 kB RAM)
 static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 120000;
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
@@ -197,6 +209,21 @@ static bool is_reply_to(const std::vector<uint8_t> &b, const Request &req) {
   return b[0] == 0x62 && b[1] == q[1] && b[2] == q[2];
 }
 
+// Fault memory reply 59 02 <mask> [code(3) status]...: keep only entries that mean a fault. Some units list
+// every code they know as "not tested yet" (the navi about 700 = 2.8 kB); Home Assistant ignores those anyway.
+static void trim_fault_list(std::vector<uint8_t> &b) {
+  if (b.size() < 3 || b[0] != 0x59 || b[1] != 0x02)
+    return;
+  size_t w = 3;
+  for (size_t r = 3; r + 4 <= b.size(); r += 4) {
+    if ((b[r + 3] & FAULT_BITS) == 0 || w + 4 > REPLY_MAX)
+      continue;
+    memmove(&b[w], &b[r], 4);
+    w += 4;
+  }
+  b.resize(w);
+}
+
 // ------------------------------------------------------------------ setup
 void LeafObd::setup() {
   if (scan_list.empty()) {
@@ -212,6 +239,17 @@ void LeafObd::setup() {
     this->tx_blocked_ = true;
     ESP_LOGW(TAG, "Transmit lock is on (%u starts without any answer) - only listening", (unsigned) this->fail_boots_);
   }
+  {
+    // number of this start: together with a counter it makes the "s" of every record unique
+    auto boots = global_preferences->make_preference<uint16_t>(fnv1_hash("leaf_obd_boot"));
+    uint16_t n = 0;
+    boots.load(&n);
+    n++;
+    boots.save(&n);
+    global_preferences->sync();
+    this->record_no_ = (uint32_t) (n & 0x7FFF) << 16;
+  }
+  this->record_.reserve(SECTOR);
   this->last_capture_ = millis() - CAPTURE_GAP_MS;
   this->bus_->add_frame_callback([this](const canbus::CanFrame &frame) { this->on_frame_(frame); });
   this->storage_init_();
@@ -220,7 +258,6 @@ void LeafObd::setup() {
     this->nvs_ok_ = nvs_open("leaf_obd", NVS_READWRITE, &this->nvs_) == ESP_OK;
     this->sdq_in_ = xQueueCreate(16, sizeof(std::string *));
     this->sdq_back_ = xQueueCreate(16, sizeof(std::string *));
-    this->sdq_line_ = static_cast<char *>(malloc(SDQ_LINE));
     this->sd_setup_();
   }
 #endif
@@ -254,8 +291,11 @@ void LeafObd::loop() {
   const uint32_t now = millis();
   this->check_bus_(now);
   this->upload_poll_();
+  this->send_records_(now);
 #ifdef USE_LEAF_OBD_SD
   if (this->sd_enabled_) {
+    if (this->sd_state_ == 2 && this->sd_buf_[0] != nullptr)
+      this->sd_free_buffers_();
     this->sd_handover_(now);
     if (!this->sdq_hold_.empty() && (this->sdq_ready_ || this->sd_state_ == 2)) {
       std::vector<std::string> held;
@@ -271,7 +311,7 @@ void LeafObd::loop() {
   }
 #endif
   const bool busy = this->active_ != nullptr || this->cycle_running_ || this->extra_pos_ < this->extra_.size();
-  this->high_freq_.set(busy || this->sd_enabled_);
+  this->high_freq_.set(busy || this->sd_state_ == 1);  // raw log: exact times for every frame
 
   if (this->active_ != nullptr) {
     if (this->rx_done_ || this->rx_failed_) {
@@ -332,7 +372,8 @@ std::string LeafObd::record_head_(const char *kind) {
     if (t.is_valid())
       ts = t.timestamp;
   }
-  return fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->seq_, (unsigned) ts,
+  this->record_no_++;
+  return fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->record_no_, (unsigned) ts,
              (unsigned) this->cycle_, kind);
 }
 
@@ -369,7 +410,7 @@ void LeafObd::start_cycle_(uint32_t now, bool fast) {
         this->queue_.push_back(&r);
     }
   }
-  this->record_ = this->record_head_(this->scan_cycle_ ? "scan" : (fast ? "schnell" : "zyklus"));
+  this->record_.assign(this->record_head_(this->scan_cycle_ ? "scan" : (fast ? "schnell" : "zyklus")));
   this->record_has_values_ = false;
   this->cycle_running_ = true;
 }
@@ -664,11 +705,16 @@ void LeafObd::finish_request_(bool ok) {
     return;
   this->cycle_replies_++;
   this->note_state_(*req);
+  trim_fault_list(this->rx_buf_);
+  if (this->rx_buf_.size() > REPLY_MAX) {
+    ESP_LOGW(TAG, "%03X:%s: reply of %u bytes is too long, skipped", req->tx, req->hex, (unsigned) this->rx_buf_.size());
+    return;
+  }
   // keep each record inside one flash sector: close it and continue in a new one
-  if (this->record_.size() + this->rx_buf_.size() * 2 + 24 > 3800 && this->record_has_values_) {
+  if (this->record_.size() + this->rx_buf_.size() * 2 + 24 > RECORD_SOFT_MAX && this->record_has_values_) {
     this->record_ += "}}";
     this->storage_append_(this->record_);
-    this->record_ = this->record_head_(this->scan_cycle_ ? "scan" : (this->fast_cycle_ ? "schnell" : "zyklus"));
+    this->record_.assign(this->record_head_(this->scan_cycle_ ? "scan" : (this->fast_cycle_ ? "schnell" : "zyklus")));
     this->record_has_values_ = false;
   }
   // key "79B:2101", value = whole reply incl. SID (61 01 ... / 7F ...)
@@ -855,19 +901,18 @@ bool LeafObd::flash_append_(const std::string &payload) {
         this->pending_--;
       off += (8 + len + 3) & ~3u;
     }
-    if (this->sector_of_(this->scan_pos_) == sec && this->scan_pos_ != this->head_)
+    if (this->sector_of_(this->scan_pos_) == sec)
       this->scan_pos_ = ((sec + 1) * SECTOR) % this->part_->size;
+    if (this->has_current_ && !this->current_on_card_() && this->sector_of_(this->current_off_) == sec)
+      this->has_current_ = false;  // the record on its way to Home Assistant is dropped here: nothing to mark later
     esp_partition_erase_range(this->part_, sec * SECTOR, SECTOR);
   }
-  std::vector<uint8_t> buf(total, 0xFF);
-  buf[0] = MAGIC;
-  buf[1] = 0xFF;
-  buf[2] = payload.size() & 0xFF;
-  buf[3] = payload.size() >> 8;
+  // header first: after a power cut in the middle the chain of records stays readable
+  uint8_t hdr[8] = {MAGIC, 0xFF, (uint8_t) (payload.size() & 0xFF), (uint8_t) (payload.size() >> 8)};
   for (int i = 0; i < 4; i++)
-    buf[4 + i] = (this->seq_ >> (8 * i)) & 0xFF;
-  memcpy(buf.data() + 8, payload.data(), payload.size());
-  if (esp_partition_write(this->part_, this->head_, buf.data(), total) != ESP_OK)
+    hdr[4 + i] = (this->seq_ >> (8 * i)) & 0xFF;
+  if (esp_partition_write(this->part_, this->head_, hdr, sizeof(hdr)) != ESP_OK ||
+      esp_partition_write(this->part_, this->head_ + sizeof(hdr), payload.data(), payload.size()) != ESP_OK)
     return false;
   if (this->pending_ == 0)
     this->scan_pos_ = this->head_;
@@ -877,8 +922,7 @@ bool LeafObd::flash_append_(const std::string &payload) {
   return true;
 }
 
-bool LeafObd::load_next() {
-  // Oldest unpublished record into current_; the YAML sends it as a Home Assistant event.
+bool LeafObd::load_next_() {
 #ifdef USE_LEAF_OBD_UPLOAD
   if (this->up_state_.load() != UP_IDLE)
     return false;  // a hotspot upload of the current record is still running
@@ -897,11 +941,18 @@ bool LeafObd::flash_load_() {
   if (this->part_ == nullptr)
     return false;
   uint8_t hdr[8];
-  for (int guard = 0; guard < 64 && this->pending_ > 0 && this->scan_pos_ != this->head_; guard++) {
+  // pending_ > 0 means there is one ahead, also when the ring is full and scan_pos_ == head_
+  for (int guard = 0; guard < 64 && this->pending_ > 0; guard++) {
     uint32_t off = this->scan_pos_;
     uint32_t sec_end = (this->sector_of_(off) + 1) * SECTOR;
+    if (this->scanned_ > this->part_->size) {
+      this->pending_ = 0;  // once around without finding any: the count was wrong
+      this->scan_pos_ = this->head_;
+      break;
+    }
     if (off + 8 > sec_end || esp_partition_read(this->part_, off, hdr, 8) != ESP_OK || hdr[0] != MAGIC) {
       this->scan_pos_ = sec_end % this->part_->size;  // rest of sector empty
+      this->scanned_ += sec_end - off;
       continue;
     }
     uint16_t len = hdr[2] | (hdr[3] << 8);
@@ -912,17 +963,19 @@ bool LeafObd::flash_load_() {
       this->current_off_ = off;
       this->current_next_ = next >= this->part_->size ? 0 : next;
       this->has_current_ = true;
+      this->scanned_ = 0;
 #ifdef USE_LEAF_OBD_SD
       this->cur_from_sd_ = false;
 #endif
       return true;
     }
     this->scan_pos_ = next >= this->part_->size ? 0 : next;
+    this->scanned_ += next - off;
   }
   return false;
 }
 
-void LeafObd::mark_sent() {
+void LeafObd::mark_sent_() {
   if (!this->has_current_)
     return;
 #ifdef USE_LEAF_OBD_SD
@@ -938,6 +991,100 @@ void LeafObd::mark_sent() {
   this->scan_pos_ = this->current_next_;
   this->has_current_ = false;
 }
+
+// ---------------------------------------------------------------- sending
+// A record leaves the store only after Home Assistant confirmed it: over the API with the action
+// "record_ack" (the integration calls it), over the hotspot with HTTP 2xx. ESPHome alone would drop
+// events silently while the TCP buffer is full or Home Assistant has not subscribed yet.
+void LeafObd::send_records_(uint32_t now) {
+  if ((int32_t) (now - this->next_send_) < 0)
+    return;
+  this->next_send_ = now + SEND_EVERY_MS;
+#ifdef USE_API_HOMEASSISTANT_SERVICES
+  if (api::global_api_server != nullptr && api::global_api_server->is_connected(true)) {
+    if (this->api_waiting_) {
+      if (now - this->api_sent_at_ < ACK_TIMEOUT_MS * this->api_tries_)
+        return;
+      this->api_waiting_ = false;
+      if (this->api_tries_ >= ACK_TRIES) {
+        ESP_LOGW(TAG, "Home Assistant does not confirm records - is the integration leaf_vlinker 0.7 running?");
+        this->api_tries_ = 0;
+        this->mark_sent_();
+      }
+    }
+    if (!this->has_current_ && !this->load_next_())
+      return;
+    if (this->api_send_()) {
+      this->api_waiting_ = true;
+      this->api_sent_at_ = now;
+      this->api_tries_++;
+    } else {
+      this->next_send_ = now + SEND_REFUSED_MS;  // TCP buffer full or Home Assistant not ready yet
+    }
+    return;
+  }
+  if (this->api_waiting_) {  // connection gone before the confirmation: the record stays in the store
+    this->api_waiting_ = false;
+    this->api_tries_ = 0;
+    this->has_current_ = false;
+  }
+#endif
+#ifdef USE_LEAF_OBD_UPLOAD
+  if (this->pending_records() == 0 || !wifi::global_wifi_component->is_connected())
+    return;
+  char ssid[wifi::SSID_BUFFER_SIZE];
+  if (this->home_ssid_.empty() || this->home_ssid_ != wifi::global_wifi_component->wifi_ssid_to(ssid))
+    this->upload_step_();
+#endif
+}
+
+bool LeafObd::api_send_() {
+#ifdef USE_API_HOMEASSISTANT_SERVICES
+#ifdef USE_LEAF_OBD_UPLOAD
+  if (this->up_state_.load() != UP_IDLE)
+    return false;  // the hotspot upload of this record is still running
+#endif
+  // name of the action in Home Assistant: esphome.<device>_record_ack
+  static const std::string ACK = [] {
+    std::string n(App.get_name().c_str(), App.get_name().size());
+    std::replace(n.begin(), n.end(), '-', '_');
+    return n + "_record_ack";
+  }();
+  api::HomeassistantActionRequest ev;
+  ev.service = ProgmemStringRef(StringRef("esphome.leaf_obd_record"));
+  ev.is_event = true;
+  ev.data.init(2);
+  auto &payload = ev.data.emplace_back();
+  payload.key = ProgmemStringRef(StringRef("payload"));
+  payload.value = ProgmemStringRef(StringRef(this->current_));
+  auto &ack = ev.data.emplace_back();
+  ack.key = ProgmemStringRef(StringRef("ack"));
+  ack.value = ProgmemStringRef(StringRef(ACK));
+  return api::global_api_server->send_homeassistant_action(ev);
+#else
+  return false;
+#endif
+}
+
+void LeafObd::ack(int32_t seq) {
+  if (!this->api_waiting_)
+    return;
+  if (seq != 0) {
+    // every record starts with {"s":<number>
+    const uint32_t cur = this->current_.size() > 5 ? strtoul(this->current_.c_str() + 5, nullptr, 10) : 0;
+    if (cur != (uint32_t) seq)
+      return;  // late confirmation of an earlier try
+  }
+  this->api_waiting_ = false;
+  this->api_tries_ = 0;
+  this->next_send_ = millis();  // next one right away
+  this->mark_sent_();
+}
+
+// ----------------------------------------------------------------- memory
+uint32_t LeafObd::free_heap() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
+uint32_t LeafObd::largest_block() { return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
+uint32_t LeafObd::lowest_heap() { return heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 
 // ---------------------------------------------------------- hotspot upload
 // On the road the ESP joins the iPhone hotspot. Home Assistant cannot reach it there (the native
@@ -956,7 +1103,7 @@ static void json_escape_append(std::string &out, const char *s) {
   }
 }
 
-void LeafObd::upload_step() {
+void LeafObd::upload_step_() {
   if (this->upload_url_.empty() || this->up_state_.load() != UP_IDLE)
     return;
   const uint32_t now = millis();
@@ -972,21 +1119,18 @@ void LeafObd::upload_step() {
       return;
     }
   }
-  if (!this->load_next())
+  if (!this->load_next_())
     return;
   // {"w":"<Wi-Fi name>","d":<record>}: the Wi-Fi name tells Home Assistant whose hotspot it is
   std::string body;
   body.reserve(this->current_.size() + 64);
   body += "{\"w\":\"";
-#ifdef USE_WIFI
-  if (wifi::global_wifi_component != nullptr) {
-    char ssid[wifi::SSID_BUFFER_SIZE];
-    json_escape_append(body, wifi::global_wifi_component->wifi_ssid_to(ssid));
-  }
-#endif
+  char ssid[wifi::SSID_BUFFER_SIZE];
+  json_escape_append(body, wifi::global_wifi_component->wifi_ssid_to(ssid));
   body += "\",\"d\":";
   body += this->current_;
   body += "}";
+  std::string().swap(this->current_);  // read again from the store if the upload fails
   this->up_body_ = std::move(body);
   this->up_state_.store(UP_QUEUED);
   xTaskNotifyGive(this->up_task_);
@@ -995,10 +1139,10 @@ void LeafObd::upload_step() {
 void LeafObd::upload_poll_() {
   const uint8_t st = this->up_state_.load();
   if (st == UP_OK) {
-    this->mark_sent();
+    this->mark_sent_();
     this->up_ok_++;
     this->up_backoff_ = 0;
-    this->up_body_.clear();
+    std::string().swap(this->up_body_);
     this->up_state_.store(UP_IDLE);
   } else if (st == UP_FAILED) {
     this->up_fail_++;
@@ -1007,7 +1151,7 @@ void LeafObd::upload_poll_() {
     this->up_retry_at_ = millis() + this->up_backoff_;
     ESP_LOGW(TAG, "Upload failed (HTTP %d), next try in %u s", this->up_status_.load(),
              (unsigned) (this->up_backoff_ / 1000));
-    this->up_body_.clear();
+    std::string().swap(this->up_body_);
     this->up_state_.store(UP_IDLE);
   }
 }
@@ -1016,9 +1160,14 @@ void LeafObd::upload_task_(void *arg) {
   auto *self = static_cast<LeafObd *>(arg);
   esp_http_client_handle_t client = nullptr;
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (self->up_state_.load() != UP_QUEUED)
+    ulTaskNotifyTake(pdTRUE, client == nullptr ? portMAX_DELAY : pdMS_TO_TICKS(UP_IDLE_CLOSE_MS));
+    if (self->up_state_.load() != UP_QUEUED) {
+      if (client != nullptr) {
+        esp_http_client_cleanup(client);  // back home or nothing to send
+        client = nullptr;
+      }
       continue;
+    }
     if (client == nullptr) {
       esp_http_client_config_t cfg = {};
       cfg.url = self->upload_url_.c_str();
@@ -1046,7 +1195,7 @@ void LeafObd::upload_task_(void *arg) {
   }
 }
 #else
-void LeafObd::upload_step() {}
+void LeafObd::upload_step_() {}
 void LeafObd::upload_poll_() {}
 #endif
 
@@ -1084,6 +1233,16 @@ void LeafObd::sd_setup_() {
   }
 }
 
+void LeafObd::sd_free_buffers_() {
+  // no usable card: the two raw log buffers (16 kB) go back (main loop, the only user besides the ended task)
+  if (this->sd_busy_)
+    return;
+  for (char *&b : this->sd_buf_) {
+    free(b);
+    b = nullptr;
+  }
+}
+
 void LeafObd::sd_log_(uint32_t id, bool ext, const uint8_t *data, uint8_t len) {
   if (this->sd_state_ == 2 || this->sd_buf_[0] == nullptr)
     return;
@@ -1095,8 +1254,9 @@ void LeafObd::sd_log_(uint32_t id, bool ext, const uint8_t *data, uint8_t len) {
   }
   const int64_t t = esp_timer_get_time() + this->sd_epoch_us_;
   char *p = this->sd_buf_[a] + n;
-  int w = snprintf(p, 64, ext ? "(%lld.%06lld) can0 %08" PRIX32 "#" : "(%lld.%06lld) can0 %03" PRIX32 "#",
-                   (long long) (t / 1000000), (long long) (t % 1000000), id);
+  int w = snprintf(p, 64, ext ? "(%" PRIu32 ".%06" PRIu32 ") can0 %08" PRIX32 "#"
+                               : "(%" PRIu32 ".%06" PRIu32 ") can0 %03" PRIX32 "#",
+                   (uint32_t) (t / 1000000), (uint32_t) (t % 1000000), id);
   if (w <= 0 || w > 40)
     return;
   len = std::min<uint8_t>(len, 8);
@@ -1211,7 +1371,7 @@ void LeafObd::sd_task_(void *arg) {
     sdmmc_card_t *card = nullptr;
     err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
   }
-  if (err != ESP_OK || self->sdq_line_ == nullptr || !self->sdq_task_init_() || !self->sd_open_next_()) {
+  if (err != ESP_OK || !self->sdq_task_init_() || !self->sd_open_next_()) {
     ESP_LOGW(TAG, "SD: no usable TF card (%s) - records stay in the flash ring, no raw CAN log",
              esp_err_to_name(err));
     self->sdq_ready_ = false;
@@ -1322,7 +1482,7 @@ bool LeafObd::sdq_task_init_() {
 
   // count the waiting records and make sure the last file ends with a complete line
   uint32_t pending = 0;
-  char *buf = this->sdq_line_;
+  char buf[512];
   for (uint32_t n = rd_no; lowest != 0 && n <= highest; n++) {
     sdq_name(name, sizeof(name), n);
     FILE *f = fopen(name, "r");
@@ -1332,7 +1492,7 @@ bool LeafObd::sdq_task_init_() {
       fseek(f, rd_off, SEEK_SET);
     size_t got;
     char last = '\n';
-    while ((got = fread(buf, 1, SDQ_LINE, f)) > 0) {
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
       for (size_t i = 0; i < got; i++)
         pending += buf[i] == '\n';
       last = buf[got - 1];
@@ -1420,7 +1580,7 @@ void LeafObd::sdq_return_queued_() {
 }
 
 bool LeafObd::sdq_load_() {
-  if (!this->sdq_ready_ || this->sdq_pending_.load() == 0 || this->sdq_line_ == nullptr)
+  if (!this->sdq_ready_ || this->sdq_pending_.load() == 0)
     return false;
   char name[40];
   for (int guard = 0; guard < 8; guard++) {
@@ -1449,12 +1609,17 @@ bool LeafObd::sdq_load_() {
       this->sdq_rd_ = nullptr;
       return false;
     }
-    char *line = this->sdq_line_;
+    this->current_.resize(SDQ_LINE);
+    char *line = this->current_.data();
     const bool got = fgets(line, SDQ_LINE, this->sdq_rd_) != nullptr;
-    const size_t len = got ? strlen(line) : 0;
-    const bool complete = len > 0 && line[len - 1] == '\n';
-    if (!complete) {
-      // end of file (a line longer than the buffer cannot happen: records are below 4 kB)
+    const long end = got ? ftell(this->sdq_rd_) : -1;  // not strlen: a damaged card may hold zero bytes
+    const size_t len = end > (long) this->sdq_rd_off_ ? end - this->sdq_rd_off_ : 0;
+    if (len == SDQ_LINE - 1 && line[len - 1] != '\n') {
+      this->sdq_rd_off_ += len;  // longer than any record: damaged, skip it piece by piece
+      continue;
+    }
+    const bool complete = len > 0 && len < SDQ_LINE && line[len - 1] == '\n';
+    if (!complete) {  // end of file
       fclose(this->sdq_rd_);
       this->sdq_rd_ = nullptr;
       if (this->sdq_rd_no_ < wr_no) {
@@ -1469,14 +1634,13 @@ bool LeafObd::sdq_load_() {
       return false;  // file being written: reopen next time to see the new lines
     }
     const uint32_t next = this->sdq_rd_off_ + len;
-    line[len - 1] = '\0';
     if (line[0] != '{' || len < 3 || line[len - 2] != '}') {  // remains of a record cut by a power loss
       this->sdq_rd_off_ = next;
       if (this->sdq_pending_.load() > 0)
         this->sdq_pending_--;
       continue;
     }
-    this->current_.assign(line, len - 1);
+    this->current_.resize(len - 1);  // without the line end
     this->sdq_cur_next_ = next;
     this->cur_from_sd_ = true;
     this->has_current_ = true;

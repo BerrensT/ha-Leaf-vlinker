@@ -222,3 +222,31 @@ async def test_range_today_from_forecast(hass: HomeAssistant, auto_enable_custom
     st = hass.states.get("sensor.leaf_akku_reichweite_heute_wetter")
     assert st.attributes["temperatur"] == 1.0 and st.attributes["tief"] == -2.0
     assert int(st.state) == insights.range_today(insights.range_model([], 37.0, 1.0), 50.0)
+
+
+async def test_esp_records_are_confirmed(hass: HomeAssistant, fake_elm) -> None:  # noqa: F811
+    """Every record that came over the API is confirmed, also repeats and unreadable ones."""
+    await _setup(hass)
+    calls = []
+
+    async def ack(call):
+        calls.append(call.data["seq"])
+        if call.data["seq"] == 3:
+            raise RuntimeError("connection gone")
+
+    hass.services.async_register("esphome", "leaf_obd_record_ack", ack)
+
+    def fire(payload, action="leaf_obd_record_ack"):
+        hass.bus.async_fire("esphome.leaf_obd_record", {"payload": payload, "ack": action} if action
+                            else {"payload": payload})
+
+    t0 = int(datetime.now().timestamp())
+    one = json.dumps({"s": 65537, "t": t0, "c": 1, "k": "zyklus", "r": {}})
+    fire(one)
+    fire(one)  # the confirmation got lost: the logger sends it again
+    fire('{"s": 2, "t"')  # cut off
+    fire(json.dumps({"s": 3, "t": t0, "c": 2, "k": "zyklus", "r": {}}))  # confirming fails: no error
+    fire(json.dumps({"s": 4, "t": t0, "c": 3, "k": "zyklus", "r": {}}), action=None)  # hotspot: HTTP confirms
+    fire(json.dumps({"s": 5, "t": t0, "c": 4, "k": "zyklus", "r": {}}), action="homeassistant_restart")
+    await hass.async_block_till_done()
+    assert calls == [65537, 65537, 0, 3]

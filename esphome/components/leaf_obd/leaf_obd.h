@@ -50,6 +50,7 @@ class LeafObd : public Component {
   void set_sd_card(bool on) { this->sd_enabled_ = on; }
 #ifdef USE_LEAF_OBD_UPLOAD
   void set_upload_url(const std::string &url) { this->upload_url_ = url; }
+  void set_home_ssid(const std::string &ssid) { this->home_ssid_ = ssid; }
 #endif
 
   void setup() override;
@@ -74,10 +75,9 @@ class LeafObd : public Component {
     return 0;
 #endif
   }
-  /// Upload from YAML: load_next() fills current_record(), mark_sent() after the event went out.
-  bool load_next();
-  const std::string &current_record() const { return this->current_; }
-  void mark_sent();
+  /// Home Assistant confirms a record (API action "record_ack"): only then it counts as sent.
+  /// seq = "s" of the record, 0 = the one just sent (Home Assistant could not read it).
+  void ack(int32_t seq);
   uint32_t cycles() const { return this->cycle_; }
 
   /// Transmit lock: set after CAN errors (e.g. CAN-High/Low swapped). Listening goes on.
@@ -90,20 +90,25 @@ class LeafObd : public Component {
   bool dc_charging() const { return this->dc_; }
   uint32_t load_captures() const { return this->captures_; }
   /// 0 = no card configured, 1 = writing, 2 = card missing or failed
-  uint8_t sd_state() const { return this->sd_state_; }
+  uint8_t sd_state() const { return this->sd_state_.load(); }
   uint32_t sd_frames() const { return this->sd_frames_; }
   uint32_t sd_dropped() const { return this->sd_dropped_; }
 
-  /// Upload over the iPhone hotspot (HTTPS POST to a Home Assistant webhook), called from YAML
-  /// while Wi-Fi is up but the API is not connected. Sends one record at a time in a background task.
-  void upload_step();
   uint32_t uploaded() const { return this->up_ok_; }
-
-  /// 12 V battery from the Victron SmartShunt (BLE, set from YAML); sent as "v" with every cycle record
-  void set_12v_voltage(float v) { this->v12_v_ = v; this->v12_at_ = millis() | 1; }
-  void set_12v_current(float a) { this->v12_a_ = a; this->v12_at_ = millis() | 1; }
-  void set_12v_soc(float soc) { this->v12_soc_ = soc; this->v12_at_ = millis() | 1; }
   uint32_t upload_failures() const { return this->up_fail_; }
+
+  /// 12 V battery from the Victron SmartShunt (BLE); sent as "v" with every cycle record
+  void set_12v(float volts, float amps, float soc) {
+    this->v12_v_ = volts;
+    this->v12_a_ = amps;
+    this->v12_soc_ = soc;
+    this->v12_at_ = millis() | 1;
+  }
+
+  /// memory figures for the diagnostic sensors (bytes): free now, largest block, lowest since start
+  static uint32_t free_heap();
+  static uint32_t largest_block();
+  static uint32_t lowest_heap();
 
  protected:
   enum class Target : uint8_t { CYCLE, WATCH, CAPTURE };
@@ -131,6 +136,23 @@ class LeafObd : public Component {
   // ---- storage (append-only ring of records in a raw data partition; with a TF card the card is used)
   void storage_init_();
   bool storage_append_(const std::string &payload);
+  bool load_next_();  // oldest record not yet sent -> current_
+  void mark_sent_();
+  bool current_on_card_() const {
+#ifdef USE_LEAF_OBD_SD
+    return this->cur_from_sd_;
+#else
+    return false;
+#endif
+  }
+
+  // ---- sending: at home as Home Assistant event over the API, on the road over the phone hotspot
+  void send_records_(uint32_t now);
+  bool api_send_();
+  uint32_t next_send_{0};
+  uint32_t api_sent_at_{0};
+  uint8_t api_tries_{0};
+  bool api_waiting_{false};  // event is out, record_ack still missing
   bool flash_append_(const std::string &payload);
   bool flash_load_();
   uint32_t sector_of_(uint32_t off) const { return off / SECTOR; }
@@ -159,6 +181,7 @@ class LeafObd : public Component {
   bool sdq_load_();
   void sdq_mark_sent_();
   void sdq_save_pos_();
+  void sd_free_buffers_();
   void sdq_return_queued_();
   bool sdq_task_init_();
   bool sdq_task_write_();
@@ -178,7 +201,6 @@ class LeafObd : public Component {
   bool cur_from_sd_{false};
   nvs_handle_t nvs_{0};
   bool nvs_ok_{false};
-  char *sdq_line_{nullptr};
 #endif
 
   // 12 V battery (Victron SmartShunt over BLE)
@@ -242,9 +264,6 @@ class LeafObd : public Component {
   uint32_t last_capture_{0};
   uint32_t captures_{0};
   std::string cap_record_;
-  std::string cap_trigger_;  // hex of the 2101 reply that started the capture
-  float peak_a_{0}, peak_v_{0}, rest_a_{0}, rest_v_{0};
-  bool have_peak_{false}, have_rest_{false};
 
   // driving style: pack power sampled by the watch, sent as "f" with every cycle record
   float st_wh_out_{0}, st_wh_regen_{0};  // Wh since boot (sampled about once a second)
@@ -254,12 +273,14 @@ class LeafObd : public Component {
   uint32_t st_last_ms_{0};
 
   // hotspot upload
+  void upload_step_();  // starts the upload of one record in the background task
   void upload_poll_();
   uint32_t up_ok_{0};
   uint32_t up_fail_{0};
 #ifdef USE_LEAF_OBD_UPLOAD
   static void upload_task_(void *arg);
   std::string upload_url_;
+  std::string home_ssid_;  // in this Wi-Fi the API is used, never the webhook
   std::string up_body_;            // handed to the task while up_state_ == UP_QUEUED
   std::atomic<uint8_t> up_state_{0};
   std::atomic<int> up_status_{0};  // HTTP status of the last attempt, -1 = no connection
@@ -281,7 +302,6 @@ class LeafObd : public Component {
   const Request *active_{nullptr};
   Target target_{Target::CYCLE};
   uint32_t sent_at_{0};
-  uint32_t last_tx_{0};
   std::vector<uint8_t> rx_buf_;
   uint16_t rx_expected_{0};
   uint8_t rx_seq_{0};
@@ -291,16 +311,18 @@ class LeafObd : public Component {
   // storage
   const esp_partition_t *part_{nullptr};
   uint32_t head_{0};      // next write offset
-  uint32_t seq_{0};       // next record sequence number
+  uint32_t seq_{0};       // next sequence number in the flash ring
+  uint32_t record_no_{0};  // "s" of the records: start number << 16 | count, never the same twice
   uint32_t pending_{0};   // records not yet published
   uint32_t scan_pos_{0};  // upload cursor
+  uint32_t scanned_{0};   // bytes passed since the last record found
   std::string current_;
   uint32_t current_off_{0};
   uint32_t current_next_{0};
   bool has_current_{false};
 
   // SD statistics (also used without a card: always 0)
-  uint8_t sd_state_{0};
+  std::atomic<uint8_t> sd_state_{0};
   uint32_t sd_frames_{0};
   uint32_t sd_dropped_{0};
 };

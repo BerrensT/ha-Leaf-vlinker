@@ -35,6 +35,13 @@ api:
   encryption:
     key: !secret leaf_obd_api_key
   reboot_timeout: 0s  # unterwegs ist kein HA da – nicht neu starten
+  actions:
+    # Die Integration leaf_vlinker bestätigt damit jeden Datensatz; erst dann gilt er als gesendet
+    - action: record_ack
+      variables:
+        seq: int
+      then:
+        - lambda: id(leaf).ack(seq);
 
 ota:
   - platform: esphome
@@ -48,7 +55,7 @@ wifi:
       password: !secret hotspot_password
       priority: 0
   reboot_timeout: 0s
-  power_save_mode: none
+  power_save_mode: light  # WLAN und Bluetooth teilen sich das Funkteil; „none“ geht zusammen nicht
 
 # CAN-Transceiver SN65HVD231: GPIO23 low = normaler Betrieb
 switch:
@@ -97,43 +104,7 @@ leaf_obd:
     mac_address: "DB:ED:E7:86:3A:96"
     bindkey: !secret victron_leaf_bindkey
   upload_url: !secret leaf_obd_webhook_url   # unterwegs: https://<Nabu-Casa-Adresse>/api/webhook/<id>
-
-# Gepufferte Datensätze an HA senden: zu Hause über die API, unterwegs über den Hotspot (Webhook)
-interval:
-  - interval: 250ms
-    then:
-      - if:
-          condition:
-            api.connected:
-          then:
-            - repeat:
-                count: 4
-                then:
-                  - if:
-                      condition:
-                        lambda: return id(leaf).load_next();
-                      then:
-                        - homeassistant.event:
-                            event: esphome.leaf_obd_record
-                            data:
-                              payload: !lambda return id(leaf).current_record();
-                        - lambda: id(leaf).mark_sent();
-          else:
-            - if:
-                condition:
-                  wifi.connected:
-                then:
-                  - lambda: id(leaf).upload_step();
-
-# Bluetooth nur zum Mithören der Victron-Werbepakete (12-V-Werte gehen als „v“ mit jedem Datensatz an HA)
-esp32_ble_tracker:
-  scan_parameters:
-    active: false
-    interval: 320ms
-    window: 60ms
-
-debug:
-  update_interval: 60s
+  home_ssid: !secret wifi_ssid   # zu Hause nie über den Webhook, sondern über die API
 
 binary_sensor:
   - platform: status
@@ -163,13 +134,33 @@ text_sensor:
       }
 
 sensor:
-  - platform: debug
-    free:
-      name: Freier Speicher
-      entity_category: diagnostic
-    block:
-      name: Größter freier Block
-      entity_category: diagnostic
+  - platform: template
+    name: Freier Speicher
+    icon: mdi:memory
+    unit_of_measurement: B
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(leaf).free_heap();
+  - platform: template
+    name: Größter freier Block
+    icon: mdi:memory
+    unit_of_measurement: B
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(leaf).largest_block();
+  - platform: template
+    name: Freier Speicher (Tiefstwert)
+    icon: mdi:memory
+    unit_of_measurement: B
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(leaf).lowest_heap();
   - platform: template
     name: Datensätze auf SD-Karte
     icon: mdi:micro-sd
