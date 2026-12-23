@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .dtc_de import enrich as enrich_dtc
 from .dtc_titles import DTC_TITLES
 
 # CAN ids
@@ -624,7 +625,7 @@ def decode_dtc_uds(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
         entry["aktiv"] = bool(status & 0x01)  # testFailed
         entry["bestaetigt"] = bool(status & 0x08)  # confirmedDTC (stored)
         entry["vorlaeufig"] = bool(status & 0x04)  # pendingDTC
-        out.append(entry)
+        out.append(enrich_dtc(entry, unit))
     return out
 
 
@@ -638,7 +639,7 @@ def decode_dtc_kwp(p: bytes, unit: str | None = None) -> list[dict[str, Any]]:
         entry = _dtc_entry(dtc_code(hi, lo), status, unit=unit)
         # ISO 14230 status: bit 6/5 = storage state (11 = present now)
         entry["aktiv"] = (status & 0x60) == 0x60
-        out.append(entry)
+        out.append(enrich_dtc(entry, unit))
     return out
 
 
@@ -657,12 +658,15 @@ def clean_scan(scan: dict[str, Any] | None) -> dict[str, Any] | None:
     if not scan:
         return scan
     scan = dict(scan)
-    scan["codes"] = [c for c in scan.get("codes", []) if is_fault(c)]
+    keys = {name: key for key, name, _tx, _rx in ECUS}
+    scan["codes"] = [
+        enrich_dtc(dict(c), keys.get(c.get("steuergeraet", ""))) for c in scan.get("codes", []) if is_fault(c)
+    ]
     units = {}
     for key, unit in (scan.get("steuergeraete") or {}).items():
         unit = dict(unit)
         if "fehler" in unit:
-            unit["fehler"] = [f for f in unit["fehler"] if is_fault(f)]
+            unit["fehler"] = [enrich_dtc(dict(f), key) for f in unit["fehler"] if is_fault(f)]
         units[key] = unit
     scan["steuergeraete"] = units
     return scan

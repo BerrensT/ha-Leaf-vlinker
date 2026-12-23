@@ -94,7 +94,9 @@ def test_stalks_at_rest():
 def test_dtc_titles():
     r = leaf.dtc_result(bytes.fromhex("5902FF307B0009"), unit="lbc")
     assert r["fehler"][0]["code"] == "P307B-00"
-    assert r["fehler"][0]["titel"] == r["fehler"][0]["text"] == "ASIC1 open"
+    assert r["fehler"][0]["titel"] == "ASIC1 open"
+    assert r["fehler"][0]["text"] == r["fehler"][0]["titel_de"] == "Zellüberwachung 1 (ASIC): Unterbrechung"
+    assert r["fehler"][0]["bewertung"] == "werkstatt"  # LBC, active
     r = leaf.dtc_result(bytes.fromhex("5902FF0A1F0009"), unit="lbc")
     assert r["fehler"][0]["text"] == "Akku-Steuergerät (LBC) Fehler"  # own German text wins
     r = leaf.dtc_result(bytes.fromhex("5902FFD0000009"), unit="eps")

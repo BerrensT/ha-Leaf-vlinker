@@ -17,7 +17,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import derived, health, insights, leaf, tracker
+from . import derived, dtc_de, health, insights, leaf, tracker
 from .const import (
     CONF_ESP_MOVING_ENTITY,
     CONF_ESP_STATUS_ENTITY,
@@ -812,6 +812,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for u in scan.get("steuergeraete", {}).values()
             },
             "dtc_scan_time": scan.get("zeit"),
+            "dtc_assessment": dtc_de.worst(scan.get("codes") or []),
+            "dtc_workshop": sum(1 for c in scan.get("codes") or [] if c.get("bewertung") == dtc_de.WERKSTATT),
             "ecu_ident": {
                 u["name"]: u["kennung"] for u in scan.get("steuergeraete", {}).values() if u.get("kennung")
             },

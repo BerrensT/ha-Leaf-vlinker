@@ -245,6 +245,18 @@
           "sportlich": "Sportlich"
         }
       },
+      "dc_forecast_kw": {
+        "name": "Schnellladung Prognose"
+      },
+      "trip_cost": {
+        "name": "Letzte Fahrt Kosten"
+      },
+      "cost_month": {
+        "name": "Ladekosten diesen Monat"
+      },
+      "battery_lifetime": {
+        "name": "Akku-Lebensdauer bis 70 %"
+      },
       "trip_kwh_100km": {
         "name": "Last trip consumption"
       },

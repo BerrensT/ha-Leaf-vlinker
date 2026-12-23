@@ -158,3 +158,30 @@ async def test_hotspot_records(hass: HomeAssistant, fake_elm, monkeypatch) -> No
     assert "ESP-Logger über Hotspot, Handy zu Hause" in home.attributes["erkannt_durch"]
     entry = hass.config_entries.async_entries("leaf_vlinker")[0]
     assert entry.runtime_data.at_home is True
+
+
+def test_dtc_german_and_assessment():
+    from custom_components.leaf_vlinker import dtc_de
+
+    stored = {
+        "codes": [
+            {"steuergeraet": "Akku-Steuergerät (LBC)", "code": "U1000-00", "status": "08",
+             "titel": "CAN comm circuit", "text": "CAN comm circuit", "aktiv": False, "bestaetigt": True},
+            {"steuergeraet": "ABS/ESP", "code": "C1101-00", "status": "09",
+             "titel": "Rear right wheel sensor 1", "text": "Rear right wheel sensor 1", "aktiv": True,
+             "bestaetigt": True},
+        ],
+        "steuergeraete": {"lbc": {"name": "Akku-Steuergerät (LBC)", "antwort": True, "fehler": []}},
+    }
+    scan = leaf.clean_scan(stored)
+    u1000, c1101 = scan["codes"]
+    assert u1000["text"] == "CAN-Kommunikation gestört" and u1000["bewertung"] == "harmlos"
+    assert c1101["text"] == "Raddrehzahlsensor hinten rechts" and c1101["bewertung"] == "werkstatt"
+    assert dtc_de.worst(scan["codes"]) == "werkstatt"
+    assert dtc_de.worst([]) is None
+    # every English title has a German one
+    titles = {t for unit in leaf.DTC_TITLES.values() for t in unit.values()}
+    assert all(dtc_de.german_title(t) for t in titles)
+    # pending only, not serious -> at most "beobachten"
+    e = dtc_de.enrich({"code": "P3000-00", "aktiv": False, "vorlaeufig": True, "bestaetigt": False}, "vcm")
+    assert e["bewertung"] == "beobachten"

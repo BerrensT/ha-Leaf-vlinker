@@ -245,6 +245,18 @@
           "sportlich": "Sporty"
         }
       },
+      "dc_forecast_kw": {
+        "name": "DC fast charge forecast"
+      },
+      "trip_cost": {
+        "name": "Last trip cost"
+      },
+      "cost_month": {
+        "name": "Charging cost this month"
+      },
+      "battery_lifetime": {
+        "name": "Battery life until 70 %"
+      },
       "trip_kwh_100km": {
         "name": "Last trip consumption"
       },
