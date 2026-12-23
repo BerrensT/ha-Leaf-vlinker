@@ -73,6 +73,9 @@ static constexpr uint8_t UP_IDLE = 0, UP_QUEUED = 1, UP_OK = 2, UP_FAILED = 3;
 static constexpr uint32_t UP_TIMEOUT_MS = 10000;
 static constexpr uint32_t UP_IDLE_CLOSE_MS = 70000;  // no record for this long: close the TLS connection (~40 kB RAM)
 static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 120000;
+static constexpr uint32_t TEST_JOIN_MS = 300000;  // hotspot test: an iPhone shows its hotspot only now and then
+static constexpr uint32_t TEST_SETTLE_MS = 1500;  // between switching Wi-Fi off and on
+static constexpr uint8_t TEST_TRIES = 3;
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
 static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
@@ -291,6 +294,9 @@ void LeafObd::loop() {
   const uint32_t now = millis();
   this->check_bus_(now);
   this->upload_poll_();
+#ifdef USE_LEAF_OBD_UPLOAD
+  this->hotspot_test_step_(now);
+#endif
   this->send_records_(now);
 #ifdef USE_LEAF_OBD_SD
   if (this->sd_enabled_) {
@@ -1104,20 +1110,15 @@ static void json_escape_append(std::string &out, const char *s) {
 }
 
 void LeafObd::upload_step_() {
-  if (this->upload_url_.empty() || this->up_state_.load() != UP_IDLE)
+  if (this->upload_url_.empty() || this->up_state_.load() != UP_IDLE || this->test_step_ != T_IDLE)
     return;
   const uint32_t now = millis();
   if (this->up_backoff_ != 0 && (int32_t) (now - this->up_retry_at_) < 0)
     return;
-  if (this->up_task_ == nullptr) {
-    // core 0, next to the Wi-Fi stack; the ESPHome main loop runs on core 1
-    if (xTaskCreatePinnedToCore(LeafObd::upload_task_, "leaf_upload", 8192, this, 2, &this->up_task_, 0) != pdPASS) {
-      this->up_task_ = nullptr;
-      ESP_LOGE(TAG, "Upload task could not be started");
-      this->up_backoff_ = UP_BACKOFF_MAX_MS;
-      this->up_retry_at_ = now + this->up_backoff_;
-      return;
-    }
+  if (!this->upload_task_ready_()) {
+    this->up_backoff_ = UP_BACKOFF_MAX_MS;
+    this->up_retry_at_ = now + this->up_backoff_;
+    return;
   }
   if (!this->load_next_())
     return;
@@ -1131,12 +1132,29 @@ void LeafObd::upload_step_() {
   body += this->current_;
   body += "}";
   std::string().swap(this->current_);  // read again from the store if the upload fails
+  this->queue_upload_(std::move(body));
+}
+
+bool LeafObd::upload_task_ready_() {
+  if (this->up_task_ != nullptr)
+    return true;
+  // core 0, next to the Wi-Fi stack; the ESPHome main loop runs on core 1
+  if (xTaskCreatePinnedToCore(LeafObd::upload_task_, "leaf_upload", 8192, this, 2, &this->up_task_, 0) == pdPASS)
+    return true;
+  this->up_task_ = nullptr;
+  ESP_LOGE(TAG, "Upload task could not be started");
+  return false;
+}
+
+void LeafObd::queue_upload_(std::string &&body) {
   this->up_body_ = std::move(body);
   this->up_state_.store(UP_QUEUED);
   xTaskNotifyGive(this->up_task_);
 }
 
 void LeafObd::upload_poll_() {
+  if (this->test_step_ == T_ANSWER)
+    return;  // that answer belongs to the hotspot test
   const uint8_t st = this->up_state_.load();
   if (st == UP_OK) {
     this->mark_sent_();
@@ -1153,6 +1171,127 @@ void LeafObd::upload_poll_() {
              (unsigned) (this->up_backoff_ / 1000));
     std::string().swap(this->up_body_);
     this->up_state_.store(UP_IDLE);
+  }
+}
+
+// ------------------------------------------------------------ hotspot test
+// The home Wi-Fi always wins, so at home the way over the hotspot would never be tried.
+void LeafObd::start_hotspot_test() {
+  if (this->test_step_ != T_IDLE || this->upload_url_.empty() || this->home_ssid_.empty() || this->networks_.empty())
+    return;
+  this->test_state_ = 1;
+  this->test_seconds_ = 0;
+  this->test_rssi_ = 0;
+  this->test_tries_ = 0;
+  this->test_seen_ = false;
+  this->test_step_ = T_LEAVE;
+  this->test_at_ = millis();
+}
+
+void LeafObd::set_networks_(bool with_home) {
+  auto *wifi = wifi::global_wifi_component;
+  wifi->disable();
+  wifi->clear_sta();
+  for (const auto &n : this->networks_) {
+    if (!with_home && this->home_ssid_ == n.ssid)
+      continue;
+    wifi::WiFiAP ap;
+    ap.set_ssid(n.ssid);
+    ap.set_password(n.password);
+    ap.set_priority(n.priority);
+    wifi->add_sta(ap);
+  }
+}
+
+void LeafObd::hotspot_test_step_(uint32_t now) {
+  if (this->test_step_ == T_IDLE)
+    return;
+  auto *wifi = wifi::global_wifi_component;
+  const uint32_t age = now - this->test_at_;
+  auto go = [&](TestStep step) {
+    this->test_step_ = step;
+    this->test_at_ = now;
+  };
+  auto finish = [&](uint8_t state) {
+    this->test_state_ = state;
+    ESP_LOGI(TAG, "Hotspot test: result %u, HTTP %d", state, this->up_status_.load());
+    go(T_RETURN);
+  };
+  switch (this->test_step_) {
+    case T_LEAVE:
+      if (age < TEST_SETTLE_MS)
+        return;  // "running" reaches Home Assistant first
+      this->set_networks_(false);
+      go(T_SWITCH);
+      return;
+    case T_SWITCH:
+      if (age < TEST_SETTLE_MS)
+        return;
+      if (!wifi->has_sta()) {
+        finish(3);
+        return;
+      }
+      wifi->enable();
+      go(T_JOIN);
+      return;
+    case T_JOIN:
+      if (wifi->is_connected()) {
+        this->test_seconds_ = age / 1000;
+        this->test_rssi_ = wifi->wifi_rssi();
+        go(T_SEND);
+        return;
+      }
+      for (const auto &found : wifi->get_scan_result())
+        this->test_seen_ |= found.get_matches();
+      if (age >= TEST_JOIN_MS)
+        finish(this->test_seen_ ? 4 : 3);
+      return;
+    case T_SEND: {
+      if (this->up_state_.load() != UP_IDLE || (this->test_tries_ > 0 && age < UP_BACKOFF_MIN_MS))
+        return;
+      if (!this->upload_task_ready_()) {
+        finish(5);
+        return;
+      }
+      char ssid[wifi::SSID_BUFFER_SIZE];
+      std::string body = "{\"w\":\"";
+      json_escape_append(body, wifi->wifi_ssid_to(ssid));
+      char tail[64];
+      snprintf(tail, sizeof(tail), "\",\"test\":true,\"rssi\":%d,\"sek\":%u}", this->test_rssi_,
+               (unsigned) this->test_seconds_);
+      body += tail;
+      this->test_tries_++;
+      go(T_ANSWER);
+      this->queue_upload_(std::move(body));
+      return;
+    }
+    case T_ANSWER: {
+      const uint8_t st = this->up_state_.load();
+      if (st == UP_QUEUED)
+        return;
+      std::string().swap(this->up_body_);
+      this->up_state_.store(UP_IDLE);
+      if (st == UP_OK) {
+        finish(2);
+      } else if (this->test_tries_ >= TEST_TRIES) {
+        finish(5);
+      } else {
+        go(T_SEND);
+      }
+      return;
+    }
+    case T_RETURN:
+      this->set_networks_(true);
+      go(T_HOME);
+      return;
+    case T_HOME:
+      if (age < TEST_SETTLE_MS)
+        return;
+      wifi->enable();
+      go(T_IDLE);
+      return;
+    default:
+      return;
   }
 }
 

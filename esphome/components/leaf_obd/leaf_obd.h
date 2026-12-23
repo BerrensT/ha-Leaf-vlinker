@@ -51,6 +51,19 @@ class LeafObd : public Component {
 #ifdef USE_LEAF_OBD_UPLOAD
   void set_upload_url(const std::string &url) { this->upload_url_ = url; }
   void set_home_ssid(const std::string &ssid) { this->home_ssid_ = ssid; }
+  /// the networks of the wifi: block, for the hotspot test (the strings stay in flash)
+  void add_network(const char *ssid, const char *password, int8_t priority) {
+    this->networks_.push_back({ssid, password, priority});
+  }
+  /// Try the way over the hotspot while at home: leave the home Wi-Fi, join one of the other networks,
+  /// send {"w":..,"test":true} to the webhook, then go back home (5 minutes at most).
+  void start_hotspot_test();
+  /// 0 = never tried, 1 = running, 2 = sent, 3 = no hotspot in sight, 4 = hotspot does not let us in,
+  /// 5 = connected, but the webhook was not reached
+  uint8_t hotspot_test_state() const { return this->test_state_; }
+  uint32_t hotspot_test_seconds() const { return this->test_seconds_; }  // until connected
+  int hotspot_test_rssi() const { return this->test_rssi_; }
+  int hotspot_test_status() const { return this->up_status_.load(); }  // HTTP status, -1 = no connection
 #endif
 
   void setup() override;
@@ -287,6 +300,26 @@ class LeafObd : public Component {
   TaskHandle_t up_task_{nullptr};
   uint32_t up_retry_at_{0};
   uint32_t up_backoff_{0};
+  bool upload_task_ready_();
+  void queue_upload_(std::string &&body);
+
+  // hotspot test
+  enum TestStep : uint8_t { T_IDLE, T_LEAVE, T_SWITCH, T_JOIN, T_SEND, T_ANSWER, T_RETURN, T_HOME };
+  void hotspot_test_step_(uint32_t now);
+  void set_networks_(bool with_home);
+  struct Network {
+    const char *ssid;
+    const char *password;
+    int8_t priority;
+  };
+  std::vector<Network> networks_;
+  uint32_t test_at_{0};
+  uint32_t test_seconds_{0};
+  int test_rssi_{0};
+  uint8_t test_state_{0};
+  uint8_t test_tries_{0};
+  TestStep test_step_{T_IDLE};
+  bool test_seen_{false};
 #endif
 
   // transmit lock

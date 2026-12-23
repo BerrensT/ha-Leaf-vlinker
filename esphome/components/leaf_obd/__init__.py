@@ -28,10 +28,17 @@ from esphome.components.esp32 import (
 )
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_EAP,
+    CONF_HIDDEN,
     CONF_ID,
     CONF_MAC_ADDRESS,
+    CONF_MANUAL_IP,
+    CONF_NETWORKS,
     CONF_OTA,
+    CONF_PASSWORD,
     CONF_POWER_SAVE_MODE,
+    CONF_PRIORITY,
+    CONF_SSID,
     CONF_TIME_ID,
     CONF_WIFI,
 )
@@ -176,6 +183,11 @@ async def to_code(config):
         cg.add(var.set_upload_url(config[CONF_UPLOAD_URL]))
         if CONF_HOME_SSID in config:
             cg.add(var.set_home_ssid(config[CONF_HOME_SSID]))
+            # the hotspot test takes the home network out for a while and puts all of them back
+            networks = CORE.config.get(CONF_WIFI, {}).get(CONF_NETWORKS, [])
+            if not any(CONF_MANUAL_IP in n or CONF_EAP in n or n.get(CONF_HIDDEN) for n in networks):
+                for n in networks:
+                    cg.add(var.add_network(n[CONF_SSID], n.get(CONF_PASSWORD, ""), int(n.get(CONF_PRIORITY, 0))))
         cg.add_define("USE_LEAF_OBD_UPLOAD")
         request_http_client()
         require_certificate_bundle()

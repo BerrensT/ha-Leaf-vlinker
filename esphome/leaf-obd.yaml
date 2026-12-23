@@ -132,6 +132,26 @@ text_sensor:
         case 2: return std::string("fehlt oder Fehler");
         default: return std::string("aus");
       }
+  - platform: template
+    name: Hotspot-Test
+    icon: mdi:cellphone-wireless
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      char t[80];
+      switch (id(leaf).hotspot_test_state()) {
+        case 0: return std::string("noch nicht getestet");
+        case 1: return std::string("läuft");
+        case 2:
+          snprintf(t, sizeof(t), "ok, verbunden nach %u s (%d dBm)", (unsigned) id(leaf).hotspot_test_seconds(),
+                   id(leaf).hotspot_test_rssi());
+          return std::string(t);
+        case 3: return std::string("Hotspot nicht gefunden");
+        case 4: return std::string("Hotspot gefunden, Anmeldung klappt nicht");
+        default:
+          snprintf(t, sizeof(t), "verbunden, aber HA nicht erreicht (HTTP %d)", id(leaf).hotspot_test_status());
+          return std::string(t);
+      }
 
 sensor:
   - platform: template
@@ -192,6 +212,12 @@ button:
     entity_category: config
     on_press:
       - lambda: id(leaf).clear_tx_block();
+  - platform: template
+    name: Hotspot testen   # verlässt kurz das Heim-WLAN (höchstens 5 Minuten), kommt von selbst zurück
+    icon: mdi:cellphone-wireless
+    entity_category: config
+    on_press:
+      - lambda: id(leaf).start_hotspot_test();
   - platform: restart
     name: Neustart
     entity_category: diagnostic
