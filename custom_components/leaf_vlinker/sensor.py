@@ -27,7 +27,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import LeafConfigEntry, derived
+from . import LeafConfigEntry, derived, insights
 from .const import STATUSES
 from .coordinator import LeafCoordinator
 from .entity import LeafEntity
@@ -79,6 +79,9 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
        attrs=derived.dash_soc_attrs),
     _d("energy_kwh", native_unit_of_measurement=KWH, device_class=SensorDeviceClass.ENERGY_STORAGE, state_class=M, suggested_display_precision=1),
     _d("range_gom", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, state_class=M, icon="mdi:map-marker-path"),
+    _d("range_today", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, icon="mdi:weather-partly-snowy",
+       value_fn=lambda d: insights.range_today(d.get("range_model"), d.get("soc_dash")),
+       attrs=lambda d: {**(d.get("range_model") or {}), "ladestand_tacho": d.get("soc_dash")}),
     _d("range_own", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, state_class=M, icon="mdi:map-marker-path",
        attrs=lambda d: {**(d.get("range_own_attrs") or {}), "messungen": d.get("consumption_samples")}),
     _d("hv_voltage", native_unit_of_measurement=UnitOfElectricPotential.VOLT, device_class=SensorDeviceClass.VOLTAGE, state_class=M, suggested_display_precision=1),

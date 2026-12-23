@@ -429,3 +429,52 @@ def lifetime_forecast(soh: float | None, km: float | None, trend_10k: float | No
     if len(hot) >= 10:
         out["tage_ueber_30_grad_prozent"] = round(sum(1 for h in hot if h["temp"] >= 30) / len(hot) * 100)
     return out
+
+
+# ------------------------------------------------------------ range today (weather)
+# Typical Leaf ZE1 consumption (kWh/100 km, mixed driving incl. heating) over the outside temperature.
+TYPICAL_CONSUMPTION = ((-10, 23.0), (0, 20.0), (5, 18.5), (10, 17.0), (15, 15.5), (20, 14.5), (25, 14.5),
+                       (30, 15.5), (35, 17.0))
+
+
+def range_model(trips: list[dict[str, Any]], capacity_kwh: float | None, temp: float | None) -> dict[str, Any] | None:
+    """Consumption expected at ``temp`` (forecast of today) and the usable energy of a full battery.
+
+    Own trips first (regression over the temperature, then the matching temperature band),
+    otherwise the typical Leaf curve scaled to the own average consumption.
+    """
+    if temp is None or not capacity_kwh:
+        return None
+    cons = basis = None
+    if (reg := _weighted_regression(trips)) is not None:
+        cons, basis = reg[0] + reg[1] * temp, f"eigene Fahrten (Temperaturverlauf, {len(trips)} Fahrten)"
+    else:
+        for lo, hi, name in TEMP_BUCKETS:
+            if lo <= temp < hi:
+                row = next((r for r in _bucket(trips, "temp", TEMP_BUCKETS) if r["bereich"] == name), None)
+                if row and row["km"] >= 30:
+                    cons, basis = row["kwh_100km"], f"eigene Fahrten bei {name}"
+                break
+    if cons is None:
+        cons, basis = _interp(TYPICAL_CONSUMPTION, temp), "typischer Leaf-Verbrauch"
+        with_temp = [t for t in trips if t.get("temp") is not None and t.get("km")]
+        km = sum(t["km"] for t in with_temp)
+        if km >= 50:
+            own = sum(t["kwh"] for t in with_temp) / km * 100.0
+            mean_t = sum(t["temp"] * t["km"] for t in with_temp) / km
+            scale = min(1.5, max(0.7, own / _interp(TYPICAL_CONSUMPTION, mean_t)))
+            cons, basis = cons * scale, "typischer Leaf-Verbrauch, an eigene Fahrten angepasst"
+    cons = min(40.0, max(8.0, cons))
+    return {
+        "kwh_100km": round(cons, 1),
+        "temperatur": round(temp, 1),
+        "nutzbar_kwh_voll": round(capacity_kwh * SOC_USABLE / 100.0, 1),
+        "grundlage": basis,
+    }
+
+
+def range_today(model: dict[str, Any] | None, soc_dash: float | None) -> int | None:
+    """km left today: usable energy at the dash state of charge / expected consumption."""
+    if not model or soc_dash is None:
+        return None
+    return round(model["nutzbar_kwh_voll"] * max(0.0, min(100.0, soc_dash)) / 100.0 / model["kwh_100km"] * 100.0)

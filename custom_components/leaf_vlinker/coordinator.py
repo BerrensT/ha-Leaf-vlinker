@@ -12,7 +12,8 @@ from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, callback
-from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -26,8 +27,10 @@ from .const import (
     DEFAULT_ESP_STATUS_ENTITY,
     CONF_WALLBOX_POWER_ENTITY,
     CONF_PRICE_AWAY_ENTITY,
+    CONF_WEATHER_ENTITY,
     CONF_PRICE_HOME_ENTITY,
     DEFAULT_PRICE_AWAY_ENTITY,
+    DEFAULT_WEATHER_ENTITY,
     DEFAULT_PRICE_HOME_ENTITY,
     DEFAULT_WALLBOX_ENERGY_ENTITY,
     DEFAULT_WALLBOX_POWER_ENTITY,
@@ -71,6 +74,7 @@ RETRY_DELAY = 120  # s before a new attempt after an error while the car stays a
 SCAN_EVERY = 6 * 3600  # s between automatic full read-outs (fault codes of all units)
 ESP_EVENT = "esphome.leaf_obd_record"  # records of the ESPHome logger (esphome/leaf-obd.yaml)
 ESP_SESSION_GAP = 300  # s without a record = car switched off
+WEATHER_EVERY = timedelta(minutes=30)  # forecast for "Reichweite heute"
 LIVE_MAX_AGE = 300  # s; older (buffered) readings never get live wallbox values or forecasts
 
 
@@ -115,6 +119,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.scan: dict[str, Any] | None = None
         self.source = "ble"
         self.esp_via: str | None = None  # "wlan" (ESPHome API at home) or "hotspot" (webhook on the road)
+        self.weather_today: dict[str, Any] | None = None
         self.esp_live_at: datetime | None = None  # last record that came in over the hotspot
         self.esp_person: str | None = None  # person entity of the hotspot's owner (from the webhook automation)
         self._esp_seen: list[tuple[Any, ...]] = []  # (sequence, cycle, time) of the last records (drops repeats)
@@ -254,6 +259,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._unsubs.append(async_track_state_change_event(self.hass, entities, self._on_gate_change))
         self._unsubs.append(self.hass.bus.async_listen(ESP_EVENT, self._on_esp_record))
+        self._unsubs.append(async_track_time_interval(self.hass, self._refresh_weather, WEATHER_EVERY))
+        self._unsubs.append(async_call_later(self.hass, 60, self._refresh_weather))
         self._evaluate()
 
     async def async_stop(self) -> None:
@@ -666,6 +673,41 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._finish_scan(units, vin, now)
         self._arm_esp_timeout()
 
+    async def _refresh_weather(self, _now: Any = None) -> None:
+        """Today's forecast temperature (mean of high and low) for the range of today."""
+        entity = self._opt(CONF_WEATHER_ENTITY, DEFAULT_WEATHER_ENTITY)
+        if not entity or self.hass.states.get(entity) is None:
+            return
+        try:
+            resp = await self.hass.services.async_call(
+                "weather", "get_forecasts", {"entity_id": entity, "type": "daily"},
+                blocking=True, return_response=True,
+            )
+            days = (resp or {}).get(entity, {}).get("forecast") or []
+        except (HomeAssistantError, KeyError, TypeError, ValueError) as err:
+            _LOGGER.debug("Wettervorhersage nicht lesbar: %s", err)
+            return
+        today = dt_util.now().date()
+        day = next((f for f in days if (dt := dt_util.parse_datetime(str(f.get("datetime", "")))) is not None
+                    and dt_util.as_local(dt).date() == today), days[0] if days else None)
+        if not day or not isinstance(day.get("temperature"), (int, float)):
+            return
+        high = float(day["temperature"])
+        low = float(day["templow"]) if isinstance(day.get("templow"), (int, float)) else None
+        self.weather_today = {
+            "temp": round((high + low) / 2.0, 1) if low is not None else high,
+            "hoch": high, "tief": low, "wetter": day.get("condition"),
+        }
+        self._merge(self._range_values())
+        self.async_update_listeners()
+
+    def _range_values(self) -> dict[str, Any]:
+        w = self.weather_today or {}
+        model = insights.range_model(self.trip_stats, self.data.get("capacity_kwh"), w.get("temp"))
+        if model is not None:
+            model = {**model, "hoch": w.get("hoch"), "tief": w.get("tief"), "wetter": w.get("wetter")}
+        return {"range_model": model}
+
     def _esp_12v(self, v: list[Any], now: datetime) -> None:
         """12 V battery from the Victron SmartShunt, heard by the ESP: [V, A (+ = charging), SOC %]."""
 
@@ -893,6 +935,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "load_weak_cells_count": len(weak) if load.get("n", 0) >= insights.LOAD_MIN_CAPTURES else None,
             "load_captures": load.get("n"),
             "dc_forecast": insights.dc_forecast(self.dc_charges, self.data.get("temp_max") or self.data.get("temp_avg")),
+            **self._range_values(),
             "battery_lifetime": insights.lifetime_forecast(
                 self.data.get("soh_best"), self.data.get("odometer"), derived.trend_per_10k_km(self.history),
                 self.history, self.data.get("qc_count"), self.data.get("l1l2_count")),
@@ -932,7 +975,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "charge_full_at", "charge_full_attrs", "charge_efficiency", "wallbox_kw", "wallbox_kwh",
                 "capacity_measurements", "consumption_samples", "tyre_check", "consumption_stats", "dc_charges",
                 "dc_curve", "load_last", "load_history", "load_weak_cells", "cost_month", "cost_months",
-                "dc_forecast", "battery_lifetime", "price_home", "price_away", "at_home")
+                "dc_forecast", "battery_lifetime", "price_home", "price_away", "at_home", "range_model")
         keep = {k: v for k, v in self.data.items() if k not in skip}
         self._store.async_delay_save(
             lambda: {

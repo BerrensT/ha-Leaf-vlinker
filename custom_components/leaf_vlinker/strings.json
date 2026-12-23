@@ -400,6 +400,9 @@
       },
       "v12_logger": {
         "name": "12 V battery (logger)"
+      },
+      "range_today": {
+        "name": "Range today (weather)"
       }
     },
     "binary_sensor": {

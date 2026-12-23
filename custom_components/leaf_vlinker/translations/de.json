@@ -400,6 +400,9 @@
       },
       "v12_logger": {
         "name": "12-V-Batterie (Logger)"
+      },
+      "range_today": {
+        "name": "Reichweite heute (Wetter)"
       }
     },
     "binary_sensor": {

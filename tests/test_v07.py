@@ -189,3 +189,36 @@ def test_dtc_german_and_assessment():
     # pending only, not serious -> at most "beobachten"
     e = dtc_de.enrich({"code": "P3000-00", "aktiv": False, "vorlaeufig": True, "bestaetigt": False}, "vcm")
     assert e["bewertung"] == "beobachten"
+
+
+def test_range_model():
+    assert insights.range_model([], 37.0, None) is None
+    m = insights.range_model([], 37.0, 0.0)
+    assert m["kwh_100km"] == 20.0 and m["grundlage"] == "typischer Leaf-Verbrauch"
+    assert m["nutzbar_kwh_voll"] == 31.4  # 85 % of 37 kWh
+    assert insights.range_today(m, 50) == 78  # 15.7 kWh / 20 kWh per 100 km
+    assert insights.range_today(m, None) is None
+    # own trips: 60 km at 0 °C with 22 kWh/100 km -> typical curve scaled by 1.1
+    trips = [{"km": 20, "kwh": 4.4, "temp": 0.0} for _ in range(3)]
+    m = insights.range_model(trips, 37.0, 10.0)
+    assert m["kwh_100km"] == 18.7 and "angepasst" in m["grundlage"]
+
+
+async def test_range_today_from_forecast(hass: HomeAssistant, auto_enable_custom_integrations):  # noqa: F811
+    from homeassistant.core import SupportsResponse
+
+    async def forecasts(call):
+        return {"weather.forecast_zuhause": {"forecast": [
+            {"datetime": datetime.now().isoformat(), "temperature": 4.0, "templow": -2.0, "condition": "cloudy"},
+        ]}}
+
+    hass.services.async_register("weather", "get_forecasts", forecasts, supports_response=SupportsResponse.ONLY)
+    hass.states.async_set("weather.forecast_zuhause", "cloudy")
+    entry = await _setup(hass)
+    coord = entry.runtime_data
+    coord.data = {**coord.data, "capacity_kwh": 37.0, "soc_dash": 50.0}
+    await coord._refresh_weather()
+    await hass.async_block_till_done()
+    st = hass.states.get("sensor.leaf_akku_reichweite_heute_wetter")
+    assert st.attributes["temperatur"] == 1.0 and st.attributes["tief"] == -2.0
+    assert int(st.state) == insights.range_today(insights.range_model([], 37.0, 1.0), 50.0)
