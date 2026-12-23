@@ -18,7 +18,7 @@ of each record to a Home Assistant webhook while the API is not connected.
 """
 
 import esphome.codegen as cg
-from esphome.components import canbus, time
+from esphome.components import canbus, ota, time
 from esphome.components.esp32 import (
     add_idf_sdkconfig_option,
     add_partition,
@@ -27,7 +27,14 @@ from esphome.components.esp32 import (
     request_software_coexistence,
 )
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_MAC_ADDRESS, CONF_POWER_SAVE_MODE, CONF_TIME_ID, CONF_WIFI
+from esphome.const import (
+    CONF_ID,
+    CONF_MAC_ADDRESS,
+    CONF_OTA,
+    CONF_POWER_SAVE_MODE,
+    CONF_TIME_ID,
+    CONF_WIFI,
+)
 from esphome.core import CORE
 import esphome.final_validate as fv
 
@@ -183,6 +190,8 @@ async def to_code(config):
         request_bluetooth()
         if CONF_WIFI in CORE.config:
             request_software_coexistence()
+        if CONF_OTA in CORE.config:
+            ota.request_ota_state_listeners()  # an update gets the radio for itself
         for name, value in {
             "CONFIG_BT_BLUEDROID_ENABLED": False,
             "CONFIG_BT_CONTROLLER_ONLY": True,

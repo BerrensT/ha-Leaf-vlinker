@@ -20,12 +20,15 @@ static constexpr uint8_t PRODUCT_ADVERTISEMENT = 0x10;
 static constexpr uint8_t RECORD_BATTERY_MONITOR = 0x02;
 static constexpr size_t HEADER = 8;  // 10 len product(2) record counter(2) key0
 
-// scanning: 60 ms out of every 320 ms (units of 0.625 ms) - the rest of the air time belongs to Wi-Fi
-static constexpr uint16_t SCAN_INTERVAL = 512, SCAN_WINDOW = 96;
+// while a burst runs the receiver is open all the time (units of 0.625 ms), Wi-Fi still gets its share
+static constexpr uint16_t SCAN_INTERVAL = 512, SCAN_WINDOW = 512;
+static constexpr uint32_t LISTEN_MS = 4000;      // longest burst, normally the shunt is heard much sooner
+static constexpr uint32_t PAUSE_MS = 20000;      // between two bursts while the shunt is in reach
+static constexpr uint32_t PAUSE_MAX_MS = 120000;  // out of reach: 20, 40, 80, 120 s
+static constexpr uint8_t RESTART_MISSES = 10;    // nothing heard that often: start the controller afresh
 static constexpr uint32_t ANSWER_TIMEOUT_MS = 2000;
 static constexpr uint32_t RETRY_MS = 5000;
 static constexpr uint8_t MAX_TRIES = 5;
-static constexpr uint32_t SILENCE_MS = 120000;  // nothing heard for this long: start the scan afresh
 
 static LeafVictron *instance = nullptr;
 
@@ -47,8 +50,22 @@ void LeafVictron::setup() {
     this->status_set_warning();
     return;
   }
+#ifdef USE_OTA_STATE_LISTENER
+  ota::get_global_ota_callback()->add_global_state_listener(this);
+#endif
   this->step_ = RESET;
 }
+
+#ifdef USE_OTA_STATE_LISTENER
+void LeafVictron::on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) {
+  // the main loop stands still during an update: hand the radio to Wi-Fi first
+  if (state == ota::OTA_STARTED && this->step_ == LISTENING && esp_vhci_host_check_send_available()) {
+    this->step_ = SCAN_OFF;
+    this->pause_ms_ = PAUSE_MS;
+    this->send_step_(millis());
+  }
+}
+#endif
 
 void LeafVictron::dump_config() {
   ESP_LOGCONFIG(TAG, "Victron SmartShunt (instant readout, listen only): %s", this->step_ == OFF ? "OFF" : "on");
@@ -62,18 +79,26 @@ void LeafVictron::loop() {
   if (this->step_ == OFF)
     return;
   const uint32_t now = millis();
+  bool heard = false;
   if (this->slot_full_.load(std::memory_order_acquire)) {
     uint8_t d[SLOT];
     const size_t len = this->slot_len_;
     memcpy(d, this->slot_, len);
     this->slot_full_.store(false, std::memory_order_release);
-    this->last_packet_ = now;
-    this->decode_(d, len);
+    heard = this->decode_(d, len);
   }
   if (this->step_ == LISTENING) {
-    if (now - this->last_packet_ > SILENCE_MS)
-      this->step_ = RESET;
-    return;
+    if (heard) {
+      this->misses_ = 0;
+      this->pause_ms_ = PAUSE_MS;
+    } else if (now - this->listen_since_ > LISTEN_MS) {
+      this->pause_ms_ = this->misses_ == 0 ? PAUSE_MS : std::min(this->pause_ms_ * 2, PAUSE_MAX_MS);
+      if (this->misses_ < 255)
+        this->misses_++;
+    } else {
+      return;
+    }
+    this->step_ = SCAN_OFF;
   }
   if (this->waiting_) {
     const uint32_t answer = this->answer_.load();
@@ -85,9 +110,10 @@ void LeafVictron::loop() {
       }
       this->step_ = static_cast<Step>(this->step_ + 1);
       if (this->step_ == LISTENING) {
-        this->last_packet_ = now;
+        this->listen_since_ = now;
         this->tries_ = 0;
-        ESP_LOGD(TAG, "Listening");
+      } else if (this->step_ == PAUSE) {
+        this->wait_until_ = (now + this->pause_ms_) | 1;
       }
     } else if (now - this->sent_at_ > ANSWER_TIMEOUT_MS) {
       this->waiting_ = false;
@@ -98,6 +124,10 @@ void LeafVictron::loop() {
   if (this->wait_until_ != 0 && (int32_t) (now - this->wait_until_) < 0)
     return;
   this->wait_until_ = 0;
+  if (this->step_ == PAUSE) {
+    const bool afresh = this->misses_ != 0 && this->misses_ % RESTART_MISSES == 0;
+    this->step_ = afresh ? RESET : SCAN_ON;
+  }
   if (esp_vhci_host_check_send_available())
     this->send_step_(now);
 }
@@ -144,8 +174,9 @@ void LeafVictron::send_step_(uint32_t now) {
       p[n++] = 1;  // only devices on the accept list
       break;
     case SCAN_ON:
+    case SCAN_OFF:
       this->opcode_ = 0x200C;
-      p[n++] = 1;
+      p[n++] = this->step_ == SCAN_ON ? 1 : 0;
       p[n++] = 0;  // no duplicate filter: the values change, the address does not
       break;
     default:
@@ -190,18 +221,18 @@ int LeafVictron::on_hci_(uint8_t *data, uint16_t len) {
 }
 
 // ---------------------------------------------------------- advertisement
-void LeafVictron::decode_(const uint8_t *d, size_t size) {
+bool LeafVictron::decode_(const uint8_t *d, size_t size) {
   if (size <= HEADER || size > HEADER + 16 || d[0] != PRODUCT_ADVERTISEMENT || d[4] != RECORD_BATTERY_MONITOR)
-    return;
+    return false;
   if (d[7] != this->key_[0]) {
     if (!this->warned_key_)
       ESP_LOGW(TAG, "Bindkey does not fit this shunt");
     this->warned_key_ = true;
-    return;
+    return false;
   }
   const uint16_t counter = d[5] | (d[6] << 8);
   if (this->have_counter_ && counter == this->last_counter_)
-    return;  // same reading again
+    return true;  // same reading again
   this->last_counter_ = counter;
   this->have_counter_ = true;
 
@@ -217,7 +248,7 @@ void LeafVictron::decode_(const uint8_t *d, size_t size) {
                   esp_aes_crypt_ctr(&ctx, len, &off, nonce, stream, d + HEADER, plain) == 0;
   esp_aes_free(&ctx);
   if (!ok || len < 15)
-    return;
+    return false;
 
   // battery monitor record: TTG u16, voltage s16 (10 mV), alarm u16, aux u16,
   // then bit-packed: aux type 2, current 22 (mA, signed), consumed Ah 20 (0.1 Ah), SOC 10 (0.1 %)
@@ -234,10 +265,12 @@ void LeafVictron::decode_(const uint8_t *d, size_t size) {
     amps = a * 0.001f;
   }
   const float soc = raw_soc == 0x3FF ? NAN : raw_soc * 0.1f;
-  this->packets_++;
+  if (this->packets_++ == 0)
+    ESP_LOGI(TAG, "SmartShunt heard: %.2f V", volts);
   if (this->parent_ != nullptr)
     this->parent_->set_12v(volts, amps, soc);
   ESP_LOGD(TAG, "12 V: %.2f V, %.2f A, %.1f %%", volts, amps, soc);
+  return true;
 }
 
 }  // namespace leaf_obd

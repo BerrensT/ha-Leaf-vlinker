@@ -7,6 +7,9 @@
 #include <atomic>
 
 #include "esphome/core/component.h"
+#ifdef USE_OTA_STATE_LISTENER
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 namespace esphome {
 namespace leaf_obd {
@@ -20,7 +23,16 @@ class LeafObd;
 /// Talks to the Bluetooth controller directly (VHCI, six commands) instead of using the Bluedroid
 /// host stack: that saves about 230 kB of flash and some 50 kB of RAM. The controller itself drops
 /// every advertisement that is not from this shunt (filter accept list).
-class LeafVictron : public Component {
+///
+/// Listens in short bursts: until the shunt was heard once, a few seconds at most, then the radio
+/// belongs to Wi-Fi alone until the next burst. Listening all the time made Wi-Fi miss the beacons
+/// of the access point, answers then took up to ten seconds.
+class LeafVictron : public Component
+#ifdef USE_OTA_STATE_LISTENER
+    ,
+                    public ota::OTAGlobalStateListener
+#endif
+{
  public:
   void set_parent(LeafObd *parent) { this->parent_ = parent; }
   void set_address(uint64_t address) { this->address_ = address; }
@@ -30,14 +42,28 @@ class LeafVictron : public Component {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::BLUETOOTH; }
   uint32_t packets() const { return this->packets_; }
+#ifdef USE_OTA_STATE_LISTENER
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) override;
+#endif
 
  protected:
-  enum Step : uint8_t { RESET, EVENT_MASK, ACCEPT_PUBLIC, ACCEPT_RANDOM, SCAN_PARAMS, SCAN_ON, LISTENING, OFF };
+  enum Step : uint8_t {
+    RESET,
+    EVENT_MASK,
+    ACCEPT_PUBLIC,
+    ACCEPT_RANDOM,
+    SCAN_PARAMS,
+    SCAN_ON,
+    LISTENING,
+    SCAN_OFF,
+    PAUSE,
+    OFF
+  };
 
   static int on_hci_(uint8_t *data, uint16_t len);  // runs in the controller task
   void send_step_(uint32_t now);
   void failed_(const char *why, uint32_t now);
-  void decode_(const uint8_t *d, size_t len);
+  bool decode_(const uint8_t *d, size_t len);  // true: a reading of this shunt
 
   LeafObd *parent_{nullptr};
   uint64_t address_{0};
@@ -54,7 +80,9 @@ class LeafVictron : public Component {
   uint16_t opcode_{0};
   uint32_t sent_at_{0};
   uint32_t wait_until_{0};
-  uint32_t last_packet_{0};
+  uint32_t listen_since_{0};
+  uint32_t pause_ms_{0};
+  uint8_t misses_{0};  // bursts in a row without the shunt
   uint8_t cmd_[16];
   std::atomic<uint32_t> answer_{0};  // opcode << 8 | status, 0 = none
 
