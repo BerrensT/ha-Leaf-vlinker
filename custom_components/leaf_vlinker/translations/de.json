@@ -397,6 +397,9 @@
       },
       "load_weak_cells_count": {
         "name": "Schwache Zellen unter Last"
+      },
+      "v12_logger": {
+        "name": "12-V-Batterie (Logger)"
       }
     },
     "binary_sensor": {

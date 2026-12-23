@@ -126,7 +126,8 @@ async def test_hotspot_records(hass: HomeAssistant, fake_elm, monkeypatch) -> No
     def rec(s, t, c, km, f, soc_hex="62130480"):
         r_ = {"79B:2101": batt, "797:221304": soc_hex, "797:22114E": "62114E00",
               "743:220E01": "620E01" + km.to_bytes(3, "big").hex().upper()}
-        return {"payload": json.dumps({"s": s, "t": t, "c": c, "k": "zyklus", "r": r_, "f": f}),
+        return {"payload": json.dumps({"s": s, "t": t, "c": c, "k": "zyklus", "r": r_, "f": f,
+                                       "v": [13.84, 4.2, None]}),
                 "quelle": "hotspot", "fahrer": "Testfahrer", "person": "person.fahrer"}
 
     t0 = int(datetime.now().timestamp()) - 600
@@ -138,6 +139,9 @@ async def test_hotspot_records(hass: HomeAssistant, fake_elm, monkeypatch) -> No
     st = hass.states.get("sensor.leaf_akku_status")
     assert st.attributes["quelle"] == "ESPHome-Logger über iPhone-Hotspot"
     assert st.attributes["zuletzt_live_unterwegs"] is not None
+    v12 = hass.states.get("sensor.leaf_akku_12_v_batterie_logger")
+    assert float(v12.state) == 13.84 and v12.attributes["strom_a"] == 4.2
+    assert v12.attributes.get("ladestand_prozent") is None
     # switched off: the next record comes after a long gap (new ESP boot, counters from zero)
     hass.bus.async_fire("esphome.leaf_obd_record", rec(13, t0 + 9000, 1, 47560, [10, 0, 0, 0, 5.0, 0.0]))
     await hass.async_block_till_done()

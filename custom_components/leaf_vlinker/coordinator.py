@@ -653,6 +653,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._process(values, now)
         if isinstance(rec.get("f"), list):
             self._esp_style(rec["f"])
+        if isinstance(rec.get("v"), list):
+            self._esp_12v(rec["v"], now)
         if event.data.get("fahrer"):
             self.tracker.set_driver(str(event.data["fahrer"]))
         if units is not None:
@@ -663,6 +665,26 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             vin = {"vin": values["vin"]} if "vin" in values else {}
             self._finish_scan(units, vin, now)
         self._arm_esp_timeout()
+
+    def _esp_12v(self, v: list[Any], now: datetime) -> None:
+        """12 V battery from the Victron SmartShunt, heard by the ESP: [V, A (+ = charging), SOC %]."""
+
+        def num(i: int, lo: float, hi: float) -> float | None:
+            try:
+                x = float(v[i])
+            except (IndexError, TypeError, ValueError):
+                return None
+            return x if lo <= x <= hi else None
+
+        volts = num(0, 5.0, 20.0)
+        if volts is None:
+            return
+        self._merge({
+            "v12_logger": round(volts, 2),
+            "v12_logger_a": num(1, -500.0, 500.0),
+            "v12_logger_soc": num(2, 0.0, 100.0),
+            "v12_logger_at": now.isoformat(timespec="seconds"),
+        })
 
     def _esp_style(self, f: list[Any]) -> None:
         """Driving-style counters of the ESP: [Wh out, Wh regen, accelerations, regen brakings, kW max, regen kW max].
