@@ -81,10 +81,14 @@ eingeschaltetem Auto, über 12→5-V-Wandler und Sicherung), CAN an Pin 6/14, Ma
 Pin 4/5, Echtzeituhr DS3231 an GPIO32/33.
 
 - Fragt dieselben Werte ab wie der vLinker (nur lesende Dienste 21/22/19/18).
-- Speichert jeden Zyklus in einem 768-kB-Ringpuffer im Flash (unterwegs ohne WLAN).
+- Speichert jeden Zyklus auf der microSD-Karte (max. 32 GB, FAT32), ohne Karte in einem
+  256-kB-Ringpuffer im Flash.
 - Zu Hause schickt er alles als Event `esphome.leaf_obd_record` an HA; die
   Integration wertet die Datensätze mit ihrem Zeitstempel aus (Fahrten, Ladungen,
   Akku-Gesundheit, Fehlercodes). Kein MQTT-Passwort nötig.
+- Ab 0.7.0 bestätigt die Integration jeden Datensatz über die ESPHome-Aktion `record_ack`. Erst
+  dann gilt er als gesendet, sonst schickt der Logger ihn erneut. **Deshalb zuerst die Integration
+  auf 0.7.0 bringen, dann den Logger aufspielen.**
 - In ESPHome beim Gerät „Darf Home-Assistant-Aktionen ausführen“ ist nicht nötig
   (Events mit Präfix `esphome.` sind erlaubt).
 
@@ -117,6 +121,34 @@ Schätzungen und als solche beschriftet.
 | Verbrauch nach Bedingungen | km-gewichteter Verbrauch nach Außentemperatur und Durchschnittsgeschwindigkeit, Anteil Heizung/Klima |
 | Reichweite im Winter | Nutzbare Energie einer vollen Ladung durch den Verbrauch bei unter 5 °C (oder hochgerechnet auf 0 °C) |
 | Zellspreizung unter Last / Schwache Zellen unter Last | Der Logger liest bei mehr als 120 A Entladung sofort alle 96 Zellen. Verglichen mit den Zellen in Ruhe ergibt das den Mehrwiderstand jeder Zelle; auffällig ab 0,3 mΩ über dem Durchschnitt nach 5 Messungen. Die Lastmessungen fließen nicht in die normale Zellstatistik ein. |
+
+## Neu in 0.7.0: Hotspot, SD-Karte, Kosten, Fahrstil, Klartext-Fehlercodes
+
+| Entität | Was sie zeigt |
+|---|---|
+| Letzte Fahrt Fahrstil | sanft, normal oder sportlich, aus Rekuperationsanteil, starken Beschleunigungen und Bremsungen je 10 km (nur ESP-Logger) |
+| Letzte Fahrt Kosten / Ladekosten diesen Monat | Aus den kWh und dem Strompreis der Ladungen, mit Kosten je 100 km und den letzten Monaten als Attribut |
+| Reichweite heute (Wetter) | Ladestand im Tacho durch den Verbrauch, der bei der heutigen Vorhersage zu erwarten ist |
+| Schnellladung Prognose | Erwartete Ladeleistung bei der jetzigen Akkutemperatur |
+| Akku-Lebensdauer bis 70 % | Kilometerstand (und mit genug Verlauf das Jahr), bei dem 70 % SOH erreicht werden. Linear gerechnet, also nur ein Richtwert. |
+| 12-V-Batterie (Logger) | Spannung, Strom und Ladestand vom Victron SmartShunt, vom Logger im Auto mitgehört |
+| Fehlercodes | Deutscher Text, Einschätzung und eine Zusammenfassung für die Werkstatt |
+
+**ESP-Logger**
+
+- **Live unterwegs:** Mit dem Handy-Hotspot (`hotspot_ssid`, 2,4 GHz) schickt er jeden Datensatz per HTTPS an einen
+  HA-Webhook. Im Heim-WLAN (`home_ssid`) läuft alles über die API.
+- **Victron:** liest die „Instant Readout“-Pakete selbst, spricht dafür direkt mit dem Bluetooth-Controller und
+  verbindet sich nie. `esp32_ble` und `esp32_ble_tracker` dürfen deshalb nicht zusätzlich in der YAML stehen, und
+  `power_save_mode: none` ist mit Bluetooth nicht möglich.
+- **Speicher:** drei Diagnosewerte (frei, größter Block, Tiefstwert) zeigen, ob es eng wird.
+
+**Akku-Zertifikat:** `dashboard/leaf-zertifikat-card.js` als Dashboard-Ressource (Modul) eintragen und die Karte
+`custom:leaf-zertifikat-card` einfügen. Sie zeigt eine A4-Seite mit allen Akku-Werten zum Drucken oder als PDF. Private
+Auswertung, kein Gutachten.
+
+Behoben: Fahrten ohne lückenlose Messung brachen in 0.6.0 beim Abschluss mit einem Fehler ab. Platzhalter des Autos
+(Motordrehzahl 16383, SOH ungefiltert 1,44 %) werden nicht mehr als Werte angezeigt.
 
 ### Quellen und Lizenzen
 

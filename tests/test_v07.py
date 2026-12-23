@@ -250,3 +250,12 @@ async def test_esp_records_are_confirmed(hass: HomeAssistant, fake_elm) -> None:
     fire(json.dumps({"s": 5, "t": t0, "c": 4, "k": "zyklus", "r": {}}), action="homeassistant_restart")
     await hass.async_block_till_done()
     assert calls == [65537, 65537, 0, 3]
+
+
+def test_placeholders_are_not_shown_as_values():
+    """Seen on the real car: 0x3FFF rpm with the inverter off, a counter instead of the raw SOH."""
+    assert leaf.decode_motor_rpm(bytes.fromhex("3FFF")) == {"motor_rpm": None}
+    assert leaf.decode_motor_rpm(bytes.fromhex("0185")) == {"motor_rpm": 389}
+    assert leaf.decode_motor_rpm(bytes.fromhex("FF9C")) == {"motor_rpm": -100}
+    d = leaf.decode_soh(bytes.fromhex("232822CC0C0090"))
+    assert d["soh"] == 89.08 and "soh_raw" not in d

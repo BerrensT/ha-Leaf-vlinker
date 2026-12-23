@@ -218,7 +218,7 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _d("shunts_count", state_class=M, icon="mdi:scale-balance", entity_category=DIAG),
     _temp("temp_min", entity_category=DIAG),
     _temp("temp_max", entity_category=DIAG),
-    _d("motor_rpm", native_unit_of_measurement="U/min", state_class=M, icon="mdi:rotate-right", entity_category=DIAG),
+    _d("motor_rpm", native_unit_of_measurement="U/min", state_class=M, icon="mdi:rotate-right", entity_category=DIAG, keep_last=False),
     _d("motor_torque", native_unit_of_measurement="Nm", state_class=M, icon="mdi:axis-z-rotate-clockwise", entity_category=DIAG,
        attrs=lambda d: {"soll": d.get("motor_torque_request"), "inverter": d.get("inverter_torque")}),
     _d("pedal", native_unit_of_measurement=PERCENTAGE, state_class=M, icon="mdi:foot-print", entity_category=DIAG),

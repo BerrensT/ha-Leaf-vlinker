@@ -195,7 +195,8 @@ def decode_soh(p: bytes) -> dict[str, Any]:
         out["hx_61"] = round(_u(p, 0, 2) / 100.0, 2)
     if len(p) >= 5 and p[4] <= 12:
         out["bars_bms"] = p[4]
-    if len(p) >= 7 and 0 < _u(p, 5, 2) <= 10000:
+    # some packs answer with a counter here (e.g. 1.44), so only a value near the SOH counts
+    if len(p) >= 7 and abs(_u(p, 5, 2) / 100.0 - soh) <= 20:
         out["soh_raw"] = round(_u(p, 5, 2) / 100.0, 2)
     if len(p) >= 16:
         cap = _u(p, 12, 4) / 10000.0
@@ -395,10 +396,18 @@ def decode_vin(p: bytes) -> dict[str, Any]:
     return {"vin": text}
 
 
+def decode_motor_rpm(p: bytes) -> dict[str, Any]:
+    """Motor speed; 0x3FFF is the placeholder while the inverter does not report one."""
+    if len(p) < 2:
+        raise DecodeError("motor_rpm: short reply")
+    raw = _s(p, 0, 2)
+    return {"motor_rpm": None if raw == 0x3FFF else raw}
+
+
 REQ_GEAR = LeafRequest("gear", VCM_TX, VCM_RX, "221156", decode_gear)
 REQ_SPEED = LeafRequest("speed", VCM_TX, VCM_RX, "22121A", _byte("speed", 0.1, True, 2, 1))
 REQ_MOTOR_POWER = LeafRequest("motor_power", VCM_TX, VCM_RX, "221146", _byte("motor_power", 40, True, 2))
-REQ_RPM = LeafRequest("motor_rpm", VCM_TX, VCM_RX, "221255", _byte("motor_rpm", 1, True, 2))
+REQ_RPM = LeafRequest("motor_rpm", VCM_TX, VCM_RX, "221255", decode_motor_rpm)
 REQ_AUX_POWER = LeafRequest("aux_power", VCM_TX, VCM_RX, "221152", _byte("aux_power", 100))
 REQ_AC_POWER = LeafRequest("ac_power", VCM_TX, VCM_RX, "221151", _byte("ac_power", 250))
 REQ_EST_AC = LeafRequest("est_ac_power", VCM_TX, VCM_RX, "221261", _byte("est_ac_power", 50))
