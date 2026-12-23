@@ -19,7 +19,7 @@ import esphome.codegen as cg
 from esphome.components import canbus, time
 from esphome.components.esp32 import add_partition, include_builtin_idf_component
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_TIME_ID
+from esphome.const import CONF_ID, CONF_MAC_ADDRESS, CONF_TIME_ID
 
 try:  # HTTPS client + root certificates (ESPHome 2026.x)
     from esphome.components.esp32 import request_http_client, require_certificate_bundle
@@ -55,6 +55,31 @@ CONF_FAST_INTERVAL = "fast_interval"
 CONF_LOAD_THRESHOLD = "load_threshold"
 CONF_SD_CARD = "sd_card"
 CONF_UPLOAD_URL = "upload_url"
+CONF_VICTRON = "victron"
+CONF_BINDKEY = "bindkey"
+CONF_ESP32_BLE_ID = "esp32_ble_id"
+
+
+def _bindkey(value):
+    value = cv.string_strict(value).strip().replace(" ", "").lower()
+    if len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+        raise cv.Invalid("bindkey must be 32 hex characters")
+    return value
+
+
+def _victron_schema(value):
+    # imported here: esp32_ble_tracker is only needed when a Victron shunt is configured
+    from esphome.components import esp32_ble_tracker
+
+    return cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(LeafVictron),
+            cv.GenerateID(CONF_ESP32_BLE_ID): cv.use_id(esp32_ble_tracker.ESP32BLETracker),
+            cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+            cv.Required(CONF_BINDKEY): _bindkey,
+        }
+    )(value)
+
 
 def _https_url(value):
     value = cv.string_strict(value)
@@ -65,6 +90,7 @@ def _https_url(value):
 
 leaf_obd_ns = cg.esphome_ns.namespace("leaf_obd")
 LeafObd = leaf_obd_ns.class_("LeafObd", cg.Component)
+LeafVictron = leaf_obd_ns.class_("LeafVictron", cg.Component)
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -85,6 +111,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_SD_CARD, default=False): cv.boolean,
         # https://<nabu casa address>/api/webhook/<id>: records go there while the API is not connected
         cv.Optional(CONF_UPLOAD_URL): _https_url,
+        # Victron SmartShunt at the 12 V battery: BLE instant readout (needs esp32_ble_tracker)
+        cv.Optional(CONF_VICTRON): _victron_schema,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -113,5 +141,17 @@ async def to_code(config):
         cg.add_define("USE_LEAF_OBD_UPLOAD")
         request_http_client()
         require_certificate_bundle()
+    if CONF_VICTRON in config:
+        from esphome.components import esp32_ble_tracker
+
+        conf = config[CONF_VICTRON]
+        cg.add_define("USE_LEAF_OBD_VICTRON")
+        vic = cg.new_Pvariable(conf[CONF_ID])
+        await cg.register_component(vic, conf)
+        await esp32_ble_tracker.register_ble_device(vic, conf)
+        cg.add(vic.set_parent(var))
+        cg.add(vic.set_address(conf[CONF_MAC_ADDRESS].as_hex))
+        key = bytes.fromhex(conf[CONF_BINDKEY])
+        cg.add(vic.set_bindkey(cg.RawExpression("std::array<uint8_t, 16>{" + ",".join(str(b) for b in key) + "}")))
     # flash ring buffer for the records while there is no usable TF card
     add_partition(config[CONF_PARTITION], "data", "undefined", config[CONF_PARTITION_SIZE] & ~0xFFF)
