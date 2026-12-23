@@ -55,6 +55,8 @@ static constexpr float ACCEL_REARM_KW = 30.0f;  // ... once it dropped below thi
 static constexpr float HARD_REGEN_KW = 25.0f;   // regeneration above this counts as a strong braking
 static constexpr float REGEN_REARM_KW = 10.0f;
 static constexpr uint32_t STYLE_MAX_STEP_MS = 2000;  // longer gaps (cycles in between) count as 2 s
+static constexpr uint32_t V12_MAX_AGE_MS = 120000;  // Victron values older than this are not sent
+static constexpr size_t SDQ_LINE = 4200;  // read buffer for one record line on the TF card (records < 4 kB)
 // hotspot upload
 static constexpr uint8_t UP_IDLE = 0, UP_QUEUED = 1, UP_OK = 2, UP_FAILED = 3;
 static constexpr uint32_t UP_TIMEOUT_MS = 10000;
@@ -214,8 +216,13 @@ void LeafObd::setup() {
   this->bus_->add_frame_callback([this](const canbus::CanFrame &frame) { this->on_frame_(frame); });
   this->storage_init_();
 #ifdef USE_LEAF_OBD_SD
-  if (this->sd_enabled_)
+  if (this->sd_enabled_) {
+    this->nvs_ok_ = nvs_open("leaf_obd", NVS_READWRITE, &this->nvs_) == ESP_OK;
+    this->sdq_in_ = xQueueCreate(16, sizeof(std::string *));
+    this->sdq_back_ = xQueueCreate(16, sizeof(std::string *));
+    this->sdq_line_ = static_cast<char *>(malloc(SDQ_LINE));
     this->sd_setup_();
+  }
 #endif
 }
 
@@ -232,7 +239,9 @@ void LeafObd::dump_config() {
     ESP_LOGE(TAG, "  Log partition '%s' not found - records are not buffered!", this->partition_name_.c_str());
   }
 #ifdef USE_LEAF_OBD_SD
-  ESP_LOGCONFIG(TAG, "  Raw CAN log on TF card: %s", this->sd_enabled_ ? "yes" : "no");
+  ESP_LOGCONFIG(TAG, "  TF card: %s (records and raw CAN log), %u records waiting there",
+                this->sd_enabled_ ? (this->sdq_ready_ ? "ready" : "not ready") : "off",
+                (unsigned) this->sdq_pending_.load());
 #endif
 #ifdef USE_LEAF_OBD_UPLOAD
   // the URL holds the webhook id (a secret): never logged
@@ -246,8 +255,20 @@ void LeafObd::loop() {
   this->check_bus_(now);
   this->upload_poll_();
 #ifdef USE_LEAF_OBD_SD
-  if (this->sd_enabled_)
+  if (this->sd_enabled_) {
     this->sd_handover_(now);
+    if (!this->sdq_hold_.empty() && (this->sdq_ready_ || this->sd_state_ == 2)) {
+      std::vector<std::string> held;
+      held.swap(this->sdq_hold_);
+      for (auto &r : held)
+        this->storage_append_(r);  // card ready: onto the card, card failed: into the flash ring
+    }
+    std::string *back = nullptr;
+    while (this->sdq_back_ != nullptr && xQueueReceive(this->sdq_back_, &back, 0) == pdTRUE) {
+      this->flash_append_(*back);  // the card failed while these were queued
+      delete back;
+    }
+  }
 #endif
   const bool busy = this->active_ != nullptr || this->cycle_running_ || this->extra_pos_ < this->extra_.size();
   this->high_freq_.set(busy || this->sd_enabled_);
@@ -294,6 +315,14 @@ void LeafObd::loop() {
     this->last_watch_ = now;
     this->send_request_(REQ_PACK, Target::WATCH);
   }
+}
+
+static std::string json_num(float x, int decimals) {
+  if (!std::isfinite(x))
+    return "null";
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%.*f", decimals, x);
+  return buf;
 }
 
 std::string LeafObd::record_head_(const char *kind) {
@@ -353,6 +382,11 @@ void LeafObd::close_cycle_record_() {
                          (unsigned) this->st_acc_, (unsigned) this->st_brake_, this->st_kw_max_, this->st_regen_max_);
     this->st_kw_max_ = 0;
     this->st_regen_max_ = 0;
+  }
+  if (this->v12_at_ != 0 && millis() - this->v12_at_ < V12_MAX_AGE_MS) {
+    // 12 V battery from the Victron SmartShunt: voltage, current (+ = charging), state of charge
+    this->record_ += ",\"v\":[" + json_num(this->v12_v_, 2) + "," + json_num(this->v12_a_, 2) + "," +
+                     json_num(this->v12_soc_, 1) + "]";
   }
   if (!this->fast_cycle_ && (this->full_cycles_ - 1) % BROADCAST_EVERY == 0 && !this->seen_.empty()) {
     std::string b = ",\"b\":{";
@@ -785,6 +819,23 @@ void LeafObd::storage_init_() {
 }
 
 bool LeafObd::storage_append_(const std::string &payload) {
+  if (payload.size() > SECTOR - 8)
+    return false;
+#ifdef USE_LEAF_OBD_SD
+  if (this->sd_enabled_) {
+    // card still being mounted: keep the first records in RAM so the order stays right
+    if (this->sd_state_ == 0 && !this->sdq_ready_ && this->sdq_hold_.size() < 16) {
+      this->sdq_hold_.push_back(payload);
+      return true;
+    }
+    if (this->sdq_push_(payload))
+      return true;
+  }
+#endif
+  return this->flash_append_(payload);
+}
+
+bool LeafObd::flash_append_(const std::string &payload) {
   if (this->part_ == nullptr || payload.size() > SECTOR - 8)
     return false;
   uint32_t total = (8 + payload.size() + 3) & ~3u;
@@ -828,12 +879,23 @@ bool LeafObd::storage_append_(const std::string &payload) {
 
 bool LeafObd::load_next() {
   // Oldest unpublished record into current_; the YAML sends it as a Home Assistant event.
-  if (this->part_ == nullptr)
-    return false;
 #ifdef USE_LEAF_OBD_UPLOAD
   if (this->up_state_.load() != UP_IDLE)
     return false;  // a hotspot upload of the current record is still running
 #endif
+  // The flash ring only fills while there is no usable card, mostly on earlier drives: first.
+  if (this->flash_load_())
+    return true;
+#ifdef USE_LEAF_OBD_SD
+  if (this->sdq_load_())
+    return true;
+#endif
+  return false;
+}
+
+bool LeafObd::flash_load_() {
+  if (this->part_ == nullptr)
+    return false;
   uint8_t hdr[8];
   for (int guard = 0; guard < 64 && this->pending_ > 0 && this->scan_pos_ != this->head_; guard++) {
     uint32_t off = this->scan_pos_;
@@ -850,6 +912,9 @@ bool LeafObd::load_next() {
       this->current_off_ = off;
       this->current_next_ = next >= this->part_->size ? 0 : next;
       this->has_current_ = true;
+#ifdef USE_LEAF_OBD_SD
+      this->cur_from_sd_ = false;
+#endif
       return true;
     }
     this->scan_pos_ = next >= this->part_->size ? 0 : next;
@@ -860,6 +925,12 @@ bool LeafObd::load_next() {
 void LeafObd::mark_sent() {
   if (!this->has_current_)
     return;
+#ifdef USE_LEAF_OBD_SD
+  if (this->cur_from_sd_) {
+    this->sdq_mark_sent_();
+    return;
+  }
+#endif
   uint8_t flag = 0x7F;
   esp_partition_write(this->part_, this->current_off_ + 1, &flag, 1);
   if (this->pending_ > 0)
@@ -985,6 +1056,10 @@ void LeafObd::upload_poll_() {}
 // The main loop fills one of two buffers; a background task writes the other one to the card.
 // Files CAN00001.LOG ... rotate at 32 MB; the oldest go when less than 64 MB are free.
 static constexpr size_t SD_BUF = 8192;
+static constexpr uint32_t SDN_BUF0 = 1, SDN_BUF1 = 2, SDN_RECORD = 4;  // SD task notification bits
+static constexpr uint32_t SDQ_FILE_MAX = 256u * 1024;                  // record files rotate at 256 kB
+static constexpr uint16_t SDQ_SAVE_EVERY = 16;  // read position to NVS every 16 sent records (HA drops repeats)
+static const char *const SDQ_DIR = "/sd/LEAFQ";
 static constexpr uint32_t SD_FILE_MAX = 32u * 1024 * 1024;
 static constexpr uint64_t SD_MIN_FREE = 64ull * 1024 * 1024;
 static constexpr uint32_t SD_HANDOVER_MS = 2000;
@@ -1003,7 +1078,7 @@ void LeafObd::sd_setup_() {
     if (t.is_valid())
       this->sd_epoch_us_ = (int64_t) t.timestamp * 1000000LL - esp_timer_get_time();
   }
-  if (xTaskCreate(LeafObd::sd_task_, "leaf_sd", 6144, this, 1, &this->sd_task_handle_) != pdPASS) {
+  if (xTaskCreate(LeafObd::sd_task_, "leaf_sd", 7168, this, 1, &this->sd_task_handle_) != pdPASS) {
     this->sd_state_ = 2;
     ESP_LOGE(TAG, "SD: writer task could not start");
   }
@@ -1049,7 +1124,7 @@ void LeafObd::sd_handover_(uint32_t now) {
   this->sd_last_handover_ = now;
   this->sd_active_ = a ^ 1;
   this->sd_busy_ = true;
-  xTaskNotify(this->sd_task_handle_, a, eSetValueWithOverwrite);
+  xTaskNotify(this->sd_task_handle_, a == 0 ? SDN_BUF0 : SDN_BUF1, eSetBits);
 }
 
 static uint32_t sd_log_number(const char *name) {
@@ -1131,51 +1206,301 @@ void LeafObd::sd_task_(void *arg) {
     slot.host_id = static_cast<spi_host_device_t>(host.slot);
     esp_vfs_fat_sdmmc_mount_config_t mount = {};
     mount.format_if_mount_failed = false;  // never format: the card may hold other files
-    mount.max_files = 2;
+    mount.max_files = 4;                   // raw log, record writer, record reader, spare
     mount.allocation_unit_size = 16 * 1024;
     sdmmc_card_t *card = nullptr;
     err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
   }
-  if (err != ESP_OK || !self->sd_open_next_()) {
-    ESP_LOGW(TAG, "SD: no usable TF card (%s) - raw CAN log off", esp_err_to_name(err));
+  if (err != ESP_OK || self->sdq_line_ == nullptr || !self->sdq_task_init_() || !self->sd_open_next_()) {
+    ESP_LOGW(TAG, "SD: no usable TF card (%s) - records stay in the flash ring, no raw CAN log",
+             esp_err_to_name(err));
+    self->sdq_ready_ = false;
     self->sd_state_ = 2;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    self->sdq_return_queued_();
+    if (self->sdq_wr_ != nullptr) {
+      fclose(self->sdq_wr_);
+      self->sdq_wr_ = nullptr;
+    }
     vTaskDelete(nullptr);
     return;
   }
   self->sd_state_ = 1;
   uint32_t last_sync = millis();
   for (;;) {
-    uint32_t idx = 0;
-    if (xTaskNotifyWait(0, UINT32_MAX, &idx, pdMS_TO_TICKS(1000)) != pdTRUE)
-      continue;
-    idx &= 1;
-    const size_t len = self->sd_len_[idx];
-    bool ok = true;
-    if (self->sd_file_bytes_ + len > SD_FILE_MAX)
-      ok = self->sd_open_next_();
-    if (ok && len > 0) {
-      ok = fwrite(self->sd_buf_[idx], 1, len, self->sd_file_) == len;
-      self->sd_file_bytes_ += len;
-      fflush(self->sd_file_);
-      if (ok && millis() - last_sync >= 5000) {
-        fsync(fileno(self->sd_file_));  // power goes with the ignition: keep the directory entry current
-        last_sync = millis();
+    uint32_t bits = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &bits, pdMS_TO_TICKS(1000));
+    bool ok = self->sdq_task_write_();  // records first: they matter more than the raw log
+    if (ok && (bits & (SDN_BUF0 | SDN_BUF1))) {
+      const uint8_t idx = (bits & SDN_BUF1) ? 1 : 0;
+      const size_t len = self->sd_len_[idx];
+      if (self->sd_file_bytes_ + len > SD_FILE_MAX)
+        ok = self->sd_open_next_();
+      if (ok && len > 0) {
+        ok = fwrite(self->sd_buf_[idx], 1, len, self->sd_file_) == len;
+        self->sd_file_bytes_ += len;
+        fflush(self->sd_file_);
+        if (ok && millis() - last_sync >= 5000) {
+          fsync(fileno(self->sd_file_));  // power goes with the ignition: keep the directory entry current
+          last_sync = millis();
+        }
       }
+      self->sd_len_[idx] = 0;
+      self->sd_busy_ = false;
     }
-    self->sd_len_[idx] = 0;
     if (!ok) {
-      ESP_LOGE(TAG, "SD: write failed - raw CAN log off");
+      ESP_LOGE(TAG, "SD: write failed - records go to the flash ring, raw CAN log off");
+      self->sdq_ready_ = false;
       self->sd_state_ = 2;
-      if (self->sd_file_ != nullptr) {
-        fclose(self->sd_file_);
-        self->sd_file_ = nullptr;
+      vTaskDelay(pdMS_TO_TICKS(50));  // a record pushed just before the flag changed is caught too
+      self->sdq_return_queued_();
+      for (FILE **f : {&self->sd_file_, &self->sdq_wr_}) {
+        if (*f != nullptr) {
+          fclose(*f);
+          *f = nullptr;
+        }
       }
       self->sd_busy_ = false;
       vTaskDelete(nullptr);
       return;
     }
-    self->sd_busy_ = false;
   }
+}
+
+// ------------------------------------------------------ record queue on the card
+static void sdq_name(char *out, size_t n, uint32_t no) { snprintf(out, n, "%s/Q%07u.REC", SDQ_DIR, (unsigned) no); }
+
+static uint32_t sdq_number(const char *name) {
+  // Q0000001.REC -> 1, anything else -> 0
+  if (strlen(name) != 12 || (name[0] != 'Q' && name[0] != 'q') || strcasecmp(name + 8, ".REC") != 0)
+    return 0;
+  uint32_t n = 0;
+  for (int i = 1; i < 8; i++) {
+    if (name[i] < '0' || name[i] > '9')
+      return 0;
+    n = n * 10 + (name[i] - '0');
+  }
+  return n;
+}
+
+bool LeafObd::sdq_task_init_() {
+  mkdir(SDQ_DIR, 0777);  // fails harmlessly when it exists
+  DIR *dir = opendir(SDQ_DIR);
+  if (dir == nullptr) {
+    ESP_LOGE(TAG, "SD: folder LEAFQ cannot be created");
+    return false;
+  }
+  uint32_t lowest = 0, highest = 0;
+  struct dirent *e;
+  while ((e = readdir(dir)) != nullptr) {
+    const uint32_t n = sdq_number(e->d_name);
+    if (n == 0)
+      continue;
+    if (lowest == 0 || n < lowest)
+      lowest = n;
+    highest = std::max(highest, n);
+  }
+  closedir(dir);
+
+  uint64_t pos = 0;
+  if (this->nvs_ok_)
+    nvs_get_u64(this->nvs_, "sdq", &pos);
+  uint32_t rd_no = pos >> 32, rd_off = pos & 0xFFFFFFFFu;
+  if (lowest == 0) {
+    rd_no = highest = 1;
+    rd_off = 0;
+  } else if (rd_no < lowest || rd_no > highest) {
+    rd_no = lowest;  // files were removed (or the card is new): start with the oldest
+    rd_off = 0;
+  }
+
+  char name[40];
+  struct stat st;
+  sdq_name(name, sizeof(name), rd_no);
+  if (rd_off > 0 && (stat(name, &st) != 0 || (uint32_t) st.st_size < rd_off))
+    rd_off = 0;  // position does not fit the file (other card): read the file from the start
+
+  // count the waiting records and make sure the last file ends with a complete line
+  uint32_t pending = 0;
+  char *buf = this->sdq_line_;
+  for (uint32_t n = rd_no; lowest != 0 && n <= highest; n++) {
+    sdq_name(name, sizeof(name), n);
+    FILE *f = fopen(name, "r");
+    if (f == nullptr)
+      continue;
+    if (n == rd_no && rd_off > 0)
+      fseek(f, rd_off, SEEK_SET);
+    size_t got;
+    char last = '\n';
+    while ((got = fread(buf, 1, SDQ_LINE, f)) > 0) {
+      for (size_t i = 0; i < got; i++)
+        pending += buf[i] == '\n';
+      last = buf[got - 1];
+    }
+    fclose(f);
+    if (n == highest && last != '\n') {
+      FILE *a = fopen(name, "a");  // power was cut in the middle of a record: close that line
+      if (a != nullptr) {
+        fputc('\n', a);
+        fclose(a);
+        pending++;
+      }
+    }
+  }
+
+  sdq_name(name, sizeof(name), highest);
+  if (stat(name, &st) == 0 && (uint32_t) st.st_size >= SDQ_FILE_MAX) {
+    highest++;
+    sdq_name(name, sizeof(name), highest);
+  }
+  this->sdq_wr_ = fopen(name, "a");
+  if (this->sdq_wr_ == nullptr) {
+    ESP_LOGE(TAG, "SD: %s cannot be opened", name);
+    return false;
+  }
+  this->sdq_wr_bytes_ = stat(name, &st) == 0 ? st.st_size : 0;
+  this->sdq_rd_no_ = rd_no;
+  this->sdq_rd_off_ = rd_off;
+  this->sdq_wr_no_ = highest;
+  this->sdq_pending_ = pending;
+  this->sdq_ready_ = true;
+  ESP_LOGI(TAG, "SD: records in LEAFQ, %u waiting, writing Q%07u.REC", (unsigned) pending, (unsigned) highest);
+  return true;
+}
+
+bool LeafObd::sdq_push_(const std::string &payload) {
+  if (!this->sdq_ready_ || this->sdq_in_ == nullptr || this->sd_task_handle_ == nullptr)
+    return false;
+  auto *rec = new std::string(payload);
+  for (char &c : *rec) {
+    if (c == '\n' || c == '\r')
+      c = ' ';  // one record per line
+  }
+  if (xQueueSend(this->sdq_in_, &rec, 0) != pdTRUE) {
+    delete rec;
+    return false;
+  }
+  xTaskNotify(this->sd_task_handle_, SDN_RECORD, eSetBits);
+  return true;
+}
+
+bool LeafObd::sdq_task_write_() {
+  std::string *rec = nullptr;
+  while (xQueuePeek(this->sdq_in_, &rec, 0) == pdTRUE) {
+    if (this->sdq_wr_bytes_ >= SDQ_FILE_MAX) {
+      char name[40];
+      fclose(this->sdq_wr_);
+      const uint32_t no = this->sdq_wr_no_.load() + 1;
+      sdq_name(name, sizeof(name), no);
+      this->sdq_wr_ = fopen(name, "a");
+      this->sdq_wr_bytes_ = 0;
+      if (this->sdq_wr_ == nullptr)
+        return false;  // the record stays queued and goes back to the main loop
+      this->sdq_wr_no_ = no;
+    }
+    FILE *f = this->sdq_wr_;
+    const bool ok = fwrite(rec->data(), 1, rec->size(), f) == rec->size() && fputc('\n', f) != EOF &&
+                    fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (!ok)
+      return false;
+    xQueueReceive(this->sdq_in_, &rec, 0);
+    this->sdq_wr_bytes_ += rec->size() + 1;
+    delete rec;
+    this->sdq_pending_++;  // only now: the line is on the card and its size is in the directory entry
+  }
+  return true;
+}
+
+void LeafObd::sdq_return_queued_() {
+  std::string *rec = nullptr;
+  while (this->sdq_in_ != nullptr && xQueueReceive(this->sdq_in_, &rec, 0) == pdTRUE) {
+    if (this->sdq_back_ == nullptr || xQueueSend(this->sdq_back_, &rec, pdMS_TO_TICKS(100)) != pdTRUE)
+      delete rec;
+  }
+}
+
+bool LeafObd::sdq_load_() {
+  if (!this->sdq_ready_ || this->sdq_pending_.load() == 0 || this->sdq_line_ == nullptr)
+    return false;
+  char name[40];
+  for (int guard = 0; guard < 8; guard++) {
+    const uint32_t wr_no = this->sdq_wr_no_.load();
+    sdq_name(name, sizeof(name), this->sdq_rd_no_);
+    bool fresh = false;
+    if (this->sdq_rd_ == nullptr) {
+      fresh = true;
+      this->sdq_rd_ = fopen(name, "r");
+      if (this->sdq_rd_ == nullptr) {
+        if (this->sdq_rd_no_ < wr_no) {
+          this->sdq_rd_no_++;  // file gone: next one
+          this->sdq_rd_off_ = 0;
+          continue;
+        }
+        return false;
+      }
+      if (fseek(this->sdq_rd_, this->sdq_rd_off_, SEEK_SET) != 0) {
+        fclose(this->sdq_rd_);
+        this->sdq_rd_ = nullptr;
+        return false;
+      }
+    }
+    if ((uint32_t) ftell(this->sdq_rd_) != this->sdq_rd_off_ && fseek(this->sdq_rd_, this->sdq_rd_off_, SEEK_SET) != 0) {
+      fclose(this->sdq_rd_);  // the last record was not confirmed: read it again
+      this->sdq_rd_ = nullptr;
+      return false;
+    }
+    char *line = this->sdq_line_;
+    const bool got = fgets(line, SDQ_LINE, this->sdq_rd_) != nullptr;
+    const size_t len = got ? strlen(line) : 0;
+    const bool complete = len > 0 && line[len - 1] == '\n';
+    if (!complete) {
+      // end of file (a line longer than the buffer cannot happen: records are below 4 kB)
+      fclose(this->sdq_rd_);
+      this->sdq_rd_ = nullptr;
+      if (this->sdq_rd_no_ < wr_no) {
+        unlink(name);  // every record of this file went out
+        this->sdq_rd_no_++;
+        this->sdq_rd_off_ = 0;
+        this->sdq_save_pos_();
+        continue;
+      }
+      if (fresh && got == false && len == 0)
+        this->sdq_pending_ = 0;  // nothing behind the read position although records were counted: recount
+      return false;  // file being written: reopen next time to see the new lines
+    }
+    const uint32_t next = this->sdq_rd_off_ + len;
+    line[len - 1] = '\0';
+    if (line[0] != '{' || len < 3 || line[len - 2] != '}') {  // remains of a record cut by a power loss
+      this->sdq_rd_off_ = next;
+      if (this->sdq_pending_.load() > 0)
+        this->sdq_pending_--;
+      continue;
+    }
+    this->current_.assign(line, len - 1);
+    this->sdq_cur_next_ = next;
+    this->cur_from_sd_ = true;
+    this->has_current_ = true;
+    return true;
+  }
+  return false;
+}
+
+void LeafObd::sdq_mark_sent_() {
+  this->sdq_rd_off_ = this->sdq_cur_next_;
+  if (this->sdq_pending_.load() > 0)
+    this->sdq_pending_--;
+  this->has_current_ = false;
+  this->cur_from_sd_ = false;
+  if (++this->sdq_unsaved_ >= SDQ_SAVE_EVERY || this->sdq_pending_.load() == 0)
+    this->sdq_save_pos_();
+}
+
+void LeafObd::sdq_save_pos_() {
+  this->sdq_unsaved_ = 0;
+  if (!this->nvs_ok_)
+    return;
+  nvs_set_u64(this->nvs_, "sdq", ((uint64_t) this->sdq_rd_no_ << 32) | this->sdq_rd_off_);
+  nvs_commit(this->nvs_);
 }
 #endif
 

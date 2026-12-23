@@ -1,7 +1,7 @@
 """ESPHome external component: Nissan Leaf OBD logger (read-only).
 
-Polls the Leaf's diagnostic requests over CAN (ISO-TP), keeps every cycle in a
-flash ring buffer and sends the raw replies to Home Assistant (event
+Polls the Leaf's diagnostic requests over CAN (ISO-TP), keeps every cycle on the
+TF card (sd_card: true; without a usable card in a flash ring buffer) and sends the raw replies to Home Assistant (event
 esphome.leaf_obd_record) as soon as the API is connected. Decoding happens in the Home Assistant integration leaf_vlinker.
 The board is powered from OBD pin 8 (switched +12 V), so it only runs while the
 car is switched on and can never wake it.
@@ -10,7 +10,8 @@ Extras: tyre pressures every cycle while driving, short cycles while DC fast
 charging, cell voltages under load (records of kind "last"), driving-style
 counters (key "f" of the cycle records), a transmit lock after CAN faults
 (e.g. CAN-High/Low swapped), optionally every CAN frame in candump format on
-the TF card and, with upload_url, live upload over a phone hotspot: HTTPS POST
+the TF card, 12 V values of a Victron SmartShunt (key "v", fed from YAML with
+set_12v_voltage/current/soc) and, with upload_url, live upload over a phone hotspot: HTTPS POST
 of each record to a Home Assistant webhook while the API is not connected.
 """
 
@@ -80,7 +81,7 @@ CONFIG_SCHEMA = cv.Schema(
         ),
         # discharge current (A) from which the 96 cells are read under load
         cv.Optional(CONF_LOAD_THRESHOLD, default=120): cv.float_range(min=30, max=400),
-        # raw CAN log on the TF card (SPI: SCLK 14, MISO 2, MOSI 15, CS 13 on the T-CAN485)
+        # records (folder LEAFQ) and raw CAN log on the TF card (SPI: SCLK 14, MISO 2, MOSI 15, CS 13 on the T-CAN485)
         cv.Optional(CONF_SD_CARD, default=False): cv.boolean,
         # https://<nabu casa address>/api/webhook/<id>: records go there while the API is not connected
         cv.Optional(CONF_UPLOAD_URL): _https_url,
@@ -105,12 +106,12 @@ async def to_code(config):
         cg.add_define("USE_LEAF_OBD_SD")
         require_fatfs()
         require_vfs_dir()
-        for name in ("sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi", "wear_levelling"):
+        for name in ("sdmmc", "esp_driver_sdmmc", "esp_driver_sdspi", "wear_levelling", "nvs_flash"):
             include_builtin_idf_component(name)
     if CONF_UPLOAD_URL in config:
         cg.add(var.set_upload_url(config[CONF_UPLOAD_URL]))
         cg.add_define("USE_LEAF_OBD_UPLOAD")
         request_http_client()
         require_certificate_bundle()
-    # raw flash ring buffer for the records while the car is away from Wi-Fi
+    # flash ring buffer for the records while there is no usable TF card
     add_partition(config[CONF_PARTITION], "data", "undefined", config[CONF_PARTITION_SIZE] & ~0xFFF)

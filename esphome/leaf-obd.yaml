@@ -2,7 +2,8 @@
 # Strom kommt über OBD-Pin 8 (nur bei eingeschaltetem Auto) → kann den Leaf nie wecken.
 # Zu Hause gehen die Daten als Event an HA (Integration leaf_vlinker). Unterwegs nutzt er den
 # iPhone-Hotspot und schickt sie live per HTTPS an einen HA-Webhook (über Nabu Casa); ohne
-# Hotspot puffert er im Flash und schickt alles, sobald wieder eine Verbindung da ist.
+# Hotspot puffert er auf der microSD-Karte (ohne Karte im Flash) und schickt alles, sobald wieder
+# eine Verbindung da ist. Dazu liest er den Victron SmartShunt der 12-V-Batterie per Bluetooth mit.
 
 esphome:
   name: leaf-obd
@@ -26,6 +27,9 @@ external_components:
       path: esphome/components
     components: [leaf_obd]
     refresh: 10min
+  - source: github://Fabian-Schmidt/esphome-victron_ble
+    components: [victron_ble]
+    refresh: 1d
 
 logger:
   level: INFO
@@ -90,7 +94,8 @@ leaf_obd:
   poll_interval: 60s
   fast_interval: 15s    # beim DC-Schnellladen
   load_threshold: 120   # A Entladestrom, ab dem die Zellen unter Last gelesen werden
-  sd_card: true         # alle CAN-Frames auf die microSD (ohne Karte: einfach aus)
+  sd_card: true         # Datensätze + alle CAN-Frames auf die microSD (max. 32 GB, FAT32); ohne Karte: Flash
+  partition_size: 0x40000   # Notpuffer im Flash (256 kB) – Platz fürs Bluetooth
   upload_url: !secret leaf_obd_webhook_url   # unterwegs: https://<Nabu-Casa-Adresse>/api/webhook/<id>
 
 # Gepufferte Datensätze an HA senden: zu Hause über die API, unterwegs über den Hotspot (Webhook)
@@ -120,6 +125,21 @@ interval:
                 then:
                   - lambda: id(leaf).upload_step();
 
+# Victron SmartShunt an der 12-V-Batterie: nur mithören (Bluetooth-Werbepakete), nie verbinden
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+    interval: 320ms
+    window: 60ms
+
+victron_ble:
+  - id: shunt
+    mac_address: "DB:ED:E7:86:3A:96"
+    bindkey: !secret victron_leaf_bindkey
+
+debug:
+  update_interval: 60s
+
 binary_sensor:
   - platform: status
     name: Verbunden
@@ -148,6 +168,42 @@ text_sensor:
       }
 
 sensor:
+  # 12-V-Werte gehen mit jedem Datensatz an HA (Schlüssel „v“); zu Hause liefert HA sie ohnehin selbst
+  - platform: victron_ble
+    victron_ble_id: shunt
+    type: BATTERY_VOLTAGE
+    id: v12_spannung
+    internal: true
+    on_value:
+      - lambda: id(leaf).set_12v_voltage(x);
+  - platform: victron_ble
+    victron_ble_id: shunt
+    type: BATTERY_CURRENT
+    id: v12_strom
+    internal: true
+    on_value:
+      - lambda: id(leaf).set_12v_current(x);
+  - platform: victron_ble
+    victron_ble_id: shunt
+    type: STATE_OF_CHARGE
+    id: v12_ladestand
+    internal: true
+    on_value:
+      - lambda: id(leaf).set_12v_soc(x);
+  - platform: debug
+    free:
+      name: Freier Speicher
+      entity_category: diagnostic
+    block:
+      name: Größter freier Block
+      entity_category: diagnostic
+  - platform: template
+    name: Datensätze auf SD-Karte
+    icon: mdi:micro-sd
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(leaf).sd_pending_records();
   - platform: template
     name: Datensätze im Puffer
     icon: mdi:database-clock

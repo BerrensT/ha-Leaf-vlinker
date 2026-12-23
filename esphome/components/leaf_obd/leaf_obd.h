@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -16,7 +17,11 @@
 #if defined(USE_LEAF_OBD_SD) || defined(USE_LEAF_OBD_UPLOAD)
 #include <cstdio>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/task.h>
+#endif
+#ifdef USE_LEAF_OBD_SD
+#include <nvs.h>
 #endif
 
 namespace esphome {
@@ -54,7 +59,21 @@ class LeafObd : public Component {
 
   /// Ask for a full read-out (fault codes of all units) in the next cycle.
   void request_scan() { this->scan_requested_ = true; }
-  uint32_t pending_records() const { return this->pending_; }
+  uint32_t pending_records() const {
+#ifdef USE_LEAF_OBD_SD
+    return this->pending_ + this->sdq_pending_.load();
+#else
+    return this->pending_;
+#endif
+  }
+  /// records waiting on the TF card (0 without card)
+  uint32_t sd_pending_records() const {
+#ifdef USE_LEAF_OBD_SD
+    return this->sdq_pending_.load();
+#else
+    return 0;
+#endif
+  }
   /// Upload from YAML: load_next() fills current_record(), mark_sent() after the event went out.
   bool load_next();
   const std::string &current_record() const { return this->current_; }
@@ -79,6 +98,11 @@ class LeafObd : public Component {
   /// while Wi-Fi is up but the API is not connected. Sends one record at a time in a background task.
   void upload_step();
   uint32_t uploaded() const { return this->up_ok_; }
+
+  /// 12 V battery from the Victron SmartShunt (BLE, set from YAML); sent as "v" with every cycle record
+  void set_12v_voltage(float v) { this->v12_v_ = v; this->v12_at_ = millis() | 1; }
+  void set_12v_current(float a) { this->v12_a_ = a; this->v12_at_ = millis() | 1; }
+  void set_12v_soc(float soc) { this->v12_soc_ = soc; this->v12_at_ = millis() | 1; }
   uint32_t upload_failures() const { return this->up_fail_; }
 
  protected:
@@ -104,9 +128,11 @@ class LeafObd : public Component {
   std::string record_head_(const char *kind);
   void note_power_(float amps, float volts, uint32_t now);
 
-  // ---- storage (append-only ring of records in a raw data partition)
+  // ---- storage (append-only ring of records in a raw data partition; with a TF card the card is used)
   void storage_init_();
   bool storage_append_(const std::string &payload);
+  bool flash_append_(const std::string &payload);
+  bool flash_load_();
   uint32_t sector_of_(uint32_t off) const { return off / SECTOR; }
 
 #ifdef USE_LEAF_OBD_SD
@@ -126,7 +152,38 @@ class LeafObd : public Component {
   TaskHandle_t sd_task_handle_{nullptr};
   uint32_t sd_last_handover_{0};
   int64_t sd_epoch_us_{0};  // wall clock at esp_timer 0, 0 = unknown (relative time)
+
+  // ---- record queue on the TF card: files LEAFQ/Q0000001.REC, one JSON record per line.
+  // The SD task writes (fsync after every record), the main loop reads; the read position is kept in NVS.
+  bool sdq_push_(const std::string &payload);
+  bool sdq_load_();
+  void sdq_mark_sent_();
+  void sdq_save_pos_();
+  void sdq_return_queued_();
+  bool sdq_task_init_();
+  bool sdq_task_write_();
+  QueueHandle_t sdq_in_{nullptr};    // main loop -> SD task (std::string *)
+  QueueHandle_t sdq_back_{nullptr};  // SD task -> main loop after a card failure (records go to flash)
+  std::vector<std::string> sdq_hold_;  // records made while the card is still being mounted
+  FILE *sdq_wr_{nullptr};              // SD task only
+  uint32_t sdq_wr_bytes_{0};
+  std::atomic<uint32_t> sdq_wr_no_{0};
+  std::atomic<uint32_t> sdq_pending_{0};
+  std::atomic<bool> sdq_ready_{false};
+  FILE *sdq_rd_{nullptr};  // main loop only
+  uint32_t sdq_rd_no_{0};
+  uint32_t sdq_rd_off_{0};
+  uint32_t sdq_cur_next_{0};
+  uint16_t sdq_unsaved_{0};
+  bool cur_from_sd_{false};
+  nvs_handle_t nvs_{0};
+  bool nvs_ok_{false};
+  char *sdq_line_{nullptr};
 #endif
+
+  // 12 V battery (Victron SmartShunt over BLE)
+  float v12_v_{NAN}, v12_a_{NAN}, v12_soc_{NAN};
+  uint32_t v12_at_{0};
 
   struct Seen {
     uint16_t id;
