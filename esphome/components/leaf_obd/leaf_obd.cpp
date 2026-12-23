@@ -39,6 +39,8 @@ static constexpr uint32_t REPLY_TIMEOUT_MS = 250;  // per frame
 static constexpr uint32_t START_DELAY_MS = 5000;   // give the car 5 s after power-on
 static constexpr uint32_t WATCH_EVERY_MS = 1000;   // pack current while the car is on
 static constexpr uint32_t CAPTURE_GAP_MS = 60000;  // at most one load capture per minute
+static constexpr float MOVING_AMPS = 30.0f;  // discharge above this = motor running (heating alone stays below)
+static constexpr uint32_t MOVING_HOLD_MS = 60000;
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
 static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
@@ -639,10 +641,16 @@ void LeafObd::note_state_(const Request &req) {
 // discharge (default 120 A) the 96 cell voltages are read right away, framed by two current
 // readings, and stored as a record of kind "last". Home Assistant compares them with the cells
 // at rest: spread under load, weakest cell, resistance per cell.
+bool LeafObd::moving() const {
+  return this->driving_ || (this->last_draw_ != 0 && millis() - this->last_draw_ < MOVING_HOLD_MS);
+}
+
 void LeafObd::on_watch_reply_(uint32_t now) {
   float amps, volts;
   if (!pack_iv(this->rx_buf_, amps, volts))
     return;
+  if (-amps >= MOVING_AMPS)
+    this->last_draw_ = now;  // only the motor draws this much: the car is moving
   if (-amps < this->load_threshold_ || now - this->last_capture_ < CAPTURE_GAP_MS || this->part_ == nullptr)
     return;
   this->last_capture_ = now;

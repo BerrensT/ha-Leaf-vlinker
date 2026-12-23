@@ -162,6 +162,21 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
     _tyre("tyre_fr"),
     _tyre("tyre_rl"),
     _tyre("tyre_rr"),
+    # ---- long-term evaluations (ESP logger: trips, fast charges, load captures)
+    _d("consumption_avg", native_unit_of_measurement="kWh/100km", state_class=M, suggested_display_precision=1, icon="mdi:chart-bar",
+       attrs=lambda d: {k: (d.get("consumption_stats") or {}).get(k) for k in
+                        ("fahrten", "km", "nach_temperatur", "nach_geschwindigkeit", "heizung_klima_anteil_prozent")}),
+    _d("range_winter", native_unit_of_measurement="km", device_class=SensorDeviceClass.DISTANCE, state_class=M, icon="mdi:snowflake",
+       attrs=lambda d: (d.get("consumption_stats") or {}).get("winter") or {}),
+    _d("dc_charges_count", state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:ev-station",
+       attrs=lambda d: {"letzte": (d.get("dc_charges") or [None])[-1], "liste": d.get("dc_charges"),
+                        "kurve_letzte": d.get("dc_curve"), "kurve_spalten": ["minute", "soc", "kw", "temp"] if d.get("dc_curve") else None}),
+    _d("load_spread_mv", native_unit_of_measurement=MV, device_class=SensorDeviceClass.VOLTAGE, state_class=M,
+       icon="mdi:battery-arrow-down-outline",
+       attrs=lambda d: {**(d.get("load_last") or {}), "verlauf": d.get("load_history"), "messungen": d.get("load_captures")}),
+    _d("load_weak_cells_count", state_class=M, icon="mdi:battery-alert-variant",
+       attrs=lambda d: {"zellen": d.get("load_weak_cells"), "messungen": d.get("load_captures"),
+                        "hinweis": "Zellen mit mindestens 0,3 mΩ mehr Widerstand als der Durchschnitt, ab 5 Messungen"}),
     # ---- fault codes
     _d("dtc_count", state_class=M, icon="mdi:car-wrench",
        attrs=lambda d: {"fehlercodes": (d.get("dtc_codes") or [])[:60] if d.get("dtc_codes") is not None else None, "steuergeraete": d.get("dtc_units"),

@@ -407,3 +407,78 @@ async def test_gate_ignores_current_below_floor(hass: HomeAssistant, fake_elm) -
         for _ in range(3):
             await hass.async_block_till_done()
         assert fake_elm.instances == []
+
+
+def _batt(amps: float, volts: float) -> str:
+    p = bytearray(leaf.payload_from_lines(ZE1_2101, "7BB"))
+    p[8:12] = int(amps * 1024).to_bytes(4, "big", signed=True)
+    p[20:22] = int(volts * 100).to_bytes(2, "big")
+    return p.hex().upper()
+
+
+def _cells(cells: list[int]) -> str:
+    return ("6102" + "".join(f"{c:04X}" for c in cells) + "00000000")
+
+
+async def test_esp_load_capture_tyres_and_home(hass: HomeAssistant, fake_elm) -> None:
+    """0.6.0: load captures stay out of the normal readings; tyre trips; 'Leaf zu Hause'."""
+    import json as _json
+
+    esp, moving, home = "binary_sensor.leaf_obd_verbunden", "binary_sensor.leaf_obd_fahrt", "device_tracker.leaf_akku_zu_hause"
+    hass.states.async_set(V, "12.4")
+    hass.states.async_set(esp, "off")
+    with patch("custom_components.leaf_vlinker.device_tracker.bluetooth.async_last_service_info", return_value=None):
+        await _setup(hass)
+        assert _st(hass, home) == "home"  # Victron just reported
+        hass.states.async_set(esp, "on")
+        await hass.async_block_till_done()
+        assert "ESP-Logger im WLAN" in hass.states.get(home).attributes["erkannt_durch"]
+        # switched off at home: the ESP disappears without "Fährt" -> stays home
+        hass.states.async_set(esp, "unavailable")
+        await hass.async_block_till_done()
+        assert _st(hass, home) == "home"
+        # drove off: "Fährt" and then the ESP leaves the WiFi; the Victron reading from the
+        # driveway (reported just before) no longer counts
+        hass.states.async_set(esp, "on")
+        hass.states.async_set(moving, "on")
+        await hass.async_block_till_done()
+        hass.states.async_set(moving, "unavailable")
+        hass.states.async_set(esp, "unavailable")
+        await hass.async_block_till_done()
+        st = hass.states.get(home)
+        assert st.state == "not_home" and st.attributes["abfahrt"]
+        # back home: the ESP is in the WiFi again
+        hass.states.async_set(esp, "on")
+        await hass.async_block_till_done()
+        assert _st(hass, home) == "home" and hass.states.get(home).attributes["abfahrt"] is None
+
+    t0 = 1_766_300_000
+
+    def send(t, c, k, r):
+        hass.bus.async_fire("esphome.leaf_obd_record", {"payload": _json.dumps({"s": c, "t": t, "c": c, "k": k, "r": r})})
+
+    rest = [3900] * 96
+    base = {"797:221304": "62130480", "797:22114E": "62114E00", "743:220E01": "620E0100B9B4"}
+    tyres = {f"743:220E2{n}": f"620E2{n}91" for n in (5, 6, 7, 8)}
+    send(t0, 1, "zyklus", {**base, "79B:2101": _batt(-2.0, 360.0), "79B:2102": _cells(rest), **tyres})
+    loaded = [3850] * 96
+    loaded[41] = 3800
+    send(t0 + 30, 1, "last", {"79B:2101": _batt(-150.0, 340.0), "79B:2102": _cells(loaded),
+                               "79B:2101b": _batt(-120.0, 346.0)})
+    for i in range(2, 5):
+        send(t0 + 60 * i, i, "zyklus", {**base, "79B:2101": _batt(-10.0, 358.0), **tyres})
+    await hass.async_block_till_done()
+    st = hass.states.get("sensor.leaf_akku_zellspreizung_unter_last")
+    assert st.state == "50"
+    assert st.attributes["schwaechste_zelle"] == 42 and st.attributes["stromsprung_a"] == 133.0
+    # the cells under load did not replace the normal cell readings
+    assert hass.states.get("sensor.leaf_akku_zellspannung_differenz").attributes["zellen_mv"][41] == 3900
+    assert _st(hass, "sensor.leaf_akku_schwache_zellen_unter_last") == "unknown"  # needs 5 captures
+    co = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    assert co.r_estimates  # pack resistance from the two currents of the capture
+    assert co.tyres.acc is not None and co.tyres.acc["n"]["fl"] == 4
+    # car switched off (gap > 5 min): the tyre trip is stored
+    send(t0 + 3600, 1, "zyklus", {**base, "79B:2101": _batt(-1.0, 360.0)})
+    await hass.async_block_till_done()
+    assert len(co.tyres.trips) == 1
+    assert _st(hass, "binary_sensor.leaf_akku_reifen_verliert_luft") == "unknown"  # needs 3 trips

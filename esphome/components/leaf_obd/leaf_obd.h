@@ -63,6 +63,8 @@ class LeafObd : public Component {
   uint8_t failed_boots() const { return this->fail_boots_; }
   void clear_tx_block();
   bool driving() const { return this->driving_; }
+  // driving gear seen in the last cycle, or a strong discharge in the last minute (for "Leaf zu Hause")
+  bool moving() const;
   bool dc_charging() const { return this->dc_; }
   uint32_t load_captures() const { return this->captures_; }
   /// 0 = no card configured, 1 = writing, 2 = card missing or failed
@@ -169,6 +171,7 @@ class LeafObd : public Component {
   std::vector<const Request *> extra_;
   size_t extra_pos_{0};
   uint32_t last_watch_{0};
+  uint32_t last_draw_{0};
   uint32_t last_capture_{0};
   uint32_t captures_{0};
   std::string cap_record_;

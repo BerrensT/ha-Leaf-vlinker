@@ -362,6 +362,21 @@
       },
       "can_broadcasts": {
         "name": "CAN-Broadcasts (ESP)"
+      },
+      "consumption_avg": {
+        "name": "Verbrauch nach Bedingungen"
+      },
+      "range_winter": {
+        "name": "Reichweite im Winter"
+      },
+      "dc_charges_count": {
+        "name": "Schnellladungen"
+      },
+      "load_spread_mv": {
+        "name": "Zellspreizung unter Last"
+      },
+      "load_weak_cells_count": {
+        "name": "Schwache Zellen unter Last"
       }
     },
     "binary_sensor": {
@@ -400,6 +415,9 @@
       },
       "insulation_warning": {
         "name": "Isolation auffällig"
+      },
+      "tyre_leak": {
+        "name": "Reifen verliert Luft"
       }
     },
     "button": {
@@ -408,6 +426,11 @@
       },
       "full_scan": {
         "name": "Komplett auslesen"
+      }
+    },
+    "device_tracker": {
+      "at_home": {
+        "name": "Zu Hause"
       }
     }
   }

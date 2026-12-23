@@ -36,6 +36,7 @@ Abfragen wie LeafSpy, nur direkt in HA über den vorhandenen Bluetooth-Proxy.
 
 * `leaf_vlinker_fahrt`: start, ende, dauer_min, km, kwh, kwh_100km, soc_start, soc_ende, km_stand
 * `leaf_vlinker_ladung`: start, ende, dauer_min, kwh_akku, soc_start, soc_ende, typ, max_kw, max_temp, km_stand
+* `leaf_vlinker_reifen` (ab 0.6.0): rad, druck_20c_bar, abweichung_zu_anderen_bar, veraenderung_bar, bar_je_30_tage, befund
 
 Eine Fahrt beginnt, wenn das Auto „an“ meldet, und endet beim Abschalten oder bei Ladebeginn.
 
@@ -105,6 +106,17 @@ Wichtige Werte stehen unter „Sensoren“, technische unter „Diagnose“.
 Ladeverluste und Wirkungsgrad nutzen die evcc-Sensoren der Wallbox (in den Optionen wählbar) und
 werden nur berechnet, wenn der Leaf selbst „AC (Wallbox)“ meldet. Alle Rechenwerte sind
 Schätzungen und als solche beschriftet.
+
+## Neu in 0.6.0: Auswertungen mit dem ESP-Logger
+
+| Entität | Was sie zeigt |
+|---|---|
+| Zu Hause (device_tracker) | Sofort „zu Hause“, sobald der ESP-Logger im WLAN ist, der Batteriewächter sendet oder der vLinker gehört wird. „Weg“, wenn der Logger „Fährt“ gemeldet hat und dann das WLAN verlässt. Bluetooth-Funkstille allein zählt nicht (der Batteriewächter fällt im Stand oft stundenlang aus). |
+| Reifen verliert Luft | Je Fahrt Mittelwert jedes Rads, auf 20 °C umgerechnet, und Vergleich mit den anderen drei Rädern. Warnung bei 0,15 bar Verlust gegenüber früher, bei mehr als 0,12 bar je 30 Tage oder unter 2,0 bar. Ab 3 Fahrten. |
+| Schnellladungen | Liste der letzten DC-Ladungen mit Dauer, kWh, mittlerer und höchster Leistung, kW bei 30/50/70 %, Temperaturanstieg und Kurve der letzten Ladung. Während DC fragt der Logger alle 15 s. |
+| Verbrauch nach Bedingungen | km-gewichteter Verbrauch nach Außentemperatur und Durchschnittsgeschwindigkeit, Anteil Heizung/Klima |
+| Reichweite im Winter | Nutzbare Energie einer vollen Ladung durch den Verbrauch bei unter 5 °C (oder hochgerechnet auf 0 °C) |
+| Zellspreizung unter Last / Schwache Zellen unter Last | Der Logger liest bei mehr als 120 A Entladung sofort alle 96 Zellen. Verglichen mit den Zellen in Ruhe ergibt das den Mehrwiderstand jeder Zelle; auffällig ab 0,3 mΩ über dem Durchschnitt nach 5 Messungen. Die Lastmessungen fließen nicht in die normale Zellstatistik ein. |
 
 ### Quellen und Lizenzen
 

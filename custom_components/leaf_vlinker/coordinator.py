@@ -17,9 +17,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import derived, health, leaf, tracker
+from . import derived, health, insights, leaf, tracker
 from .const import (
+    CONF_ESP_MOVING_ENTITY,
+    CONF_ESP_STATUS_ENTITY,
     CONF_WALLBOX_ENERGY_ENTITY,
+    DEFAULT_ESP_MOVING_ENTITY,
+    DEFAULT_ESP_STATUS_ENTITY,
     CONF_WALLBOX_POWER_ENTITY,
     DEFAULT_WALLBOX_ENERGY_ENTITY,
     DEFAULT_WALLBOX_POWER_ENTITY,
@@ -95,6 +99,14 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_iv: tuple[float, float] | None = None
         self.tracker = tracker.Tracker()
         self.cell_stats: dict[str, Any] | None = None
+        self.tyres = insights.TyreMonitor()
+        self.tyre_check: dict[str, Any] | None = None
+        self.trip_stats: list[dict[str, Any]] = []
+        self.dc_charges: list[dict[str, Any]] = []
+        self.dc_total = 0
+        self.dc_curve: list[list[Any]] | None = None
+        self.load_stats: dict[str, Any] | None = None
+        self.rest_cells: dict[str, Any] | None = None
         self._cell_stats_at: datetime | None = None
         self.scan: dict[str, Any] | None = None
         self.source = "ble"
@@ -119,6 +131,14 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def extra_entity(self) -> str | None:
         return self._opt(CONF_GATE_EXTRA_ENTITY, None) or None
+
+    @property
+    def esp_status_entity(self) -> str:
+        return self._opt(CONF_ESP_STATUS_ENTITY, DEFAULT_ESP_STATUS_ENTITY)
+
+    @property
+    def esp_moving_entity(self) -> str:
+        return self._opt(CONF_ESP_MOVING_ENTITY, DEFAULT_ESP_MOVING_ENTITY)
 
     @property
     def nominal_voltage(self) -> float:
@@ -203,6 +223,14 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.r_estimates = stored.get("r_estimates", [])
         self.tracker = tracker.Tracker(stored.get("tracker"))
         self.cell_stats = stored.get("cell_stats")
+        self.tyres = insights.TyreMonitor(stored.get("tyres"))
+        self.tyre_check = stored.get("tyre_check")
+        self.trip_stats = stored.get("trip_stats", [])
+        self.dc_charges = stored.get("dc_charges", [])
+        self.dc_total = stored.get("dc_total", len(self.dc_charges))
+        self.dc_curve = stored.get("dc_curve")
+        self.load_stats = stored.get("load_stats")
+        self.rest_cells = stored.get("rest_cells")
         self.scan = leaf.clean_scan(stored.get("scan"))
         self.broadcasts = stored.get("broadcasts", {})
         last = stored.get("last", {})
@@ -382,7 +410,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._afterrun = False
             if elm is not None:
                 await elm.disconnect()
-            self._handle_events(self.tracker.session_ended(dt_util.now()))
+            self._session_end(dt_util.now())
             self._task = None
             if self.status not in (STATUS_ERROR, STATUS_LOCKED):
                 self._set_status(STATUS_SLEEPING)
@@ -505,6 +533,12 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._merge(values)
         if values.get("cells_mv"):
             self._update_cell_stats(values["cells_mv"], now)
+            amps = values.get("hv_current")
+            if amps is not None and abs(amps) <= insights.LOAD_REST_MAX_A:
+                self.rest_cells = {"zeit": now.isoformat(timespec="seconds"), "strom_a": amps,
+                                   "zellen": values["cells_mv"]}
+        if any(values.get(f"tyre_{w}") for w in insights.WHEELS):
+            self.tyres.add_reading(values, self.data.get("ambient_temp"), now)
         if battery:
             self._update_health(now)
             self._handle_events(self.tracker.update(self.data, now))
@@ -569,10 +603,14 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cycle = rec.get("c") or 0
         last = self._esp_last
         if last is not None and ((now - last[0]).total_seconds() > ESP_SESSION_GAP or cycle < last[1]):
-            self._handle_events(self.tracker.session_ended(last[0]))  # car was switched off in between
+            self._session_end(last[0])  # car was switched off in between
             self._last_iv = None
         self._esp_last = (now, cycle)
         self.source = "esp"
+        if rec.get("k") == "last":
+            self._on_load_record(replies, now)
+            self._arm_esp_timeout()
+            return
         if rec.get("b"):
             self._merge_broadcasts(rec["b"], now)
         if values:
@@ -585,6 +623,31 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             vin = {"vin": values["vin"]} if "vin" in values else {}
             self._finish_scan(units, vin, now)
         self._arm_esp_timeout()
+
+    def _on_load_record(self, replies: dict[str, str], now: datetime) -> None:
+        """Cells read right after the ESP saw a high discharge current (k = "last").
+
+        Kept apart from the normal readings: cell voltages under load would spoil the
+        cell statistics and the trip/charge bookkeeping.
+        """
+        before, _ = leaf.decode_record({k: v for k, v in replies.items() if k.upper() in ("79B:2101", "79B:2102")})
+        after, _ = leaf.decode_record({"79B:2101": replies.get("79B:2101b") or replies.get("79B:2101B") or ""})
+        cells, amps, volts = before.get("cells_mv"), before.get("hv_current"), before.get("hv_voltage")
+        if not cells or amps is None or volts is None:
+            return
+        if after.get("hv_current") is not None and after.get("hv_voltage") is not None:
+            r = health.resistance_pair((volts, amps), (after["hv_voltage"], after["hv_current"]))
+            if r is not None:
+                self.r_estimates = (self.r_estimates + [r])[-100:]
+            amps = (amps + after["hv_current"]) / 2.0
+            volts = (volts + after["hv_voltage"]) / 2.0
+        cap = insights.load_capture(self.rest_cells, cells, amps, volts, now)
+        if cap is None:
+            return
+        self.load_stats = insights.update_load_stats(self.load_stats, cap)
+        self._merge(self._tracking_values())
+        self._save()
+        self.async_update_listeners()
 
     def _merge_broadcasts(self, seen: dict[str, Any], now: datetime) -> None:
         """CAN ids the ESP logger heard passively ({"5BC": [count, "hex"], ...})."""
@@ -608,7 +671,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _esp_timeout(self, _now: datetime) -> None:
         self._esp_timer = None
         if self._esp_last is not None and (dt_util.now() - self._esp_last[0]).total_seconds() >= ESP_SESSION_GAP - 5:
-            self._handle_events(self.tracker.session_ended(self._esp_last[0]))
+            self._session_end(self._esp_last[0])
             self._esp_last = None
             self.async_update_listeners()
 
@@ -717,10 +780,53 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cell_stats_samples": (self.cell_stats or {}).get("n"),
             "trip_active": self.tracker.trip is not None,
             "charge_active": self.tracker.charge is not None,
+            **self._insight_values(),
         }
+
+    def _insight_values(self) -> dict[str, Any]:
+        stats = insights.consumption_stats(self.trip_stats, self.data.get("capacity_kwh"))
+        check = self.tyre_check or {}
+        load = self.load_stats or {}
+        weak = insights.weak_cells_under_load(self.load_stats)
+        return {
+            "tyre_leak": check.get("warnung"),
+            "tyre_check": check or None,
+            "consumption_stats": stats,
+            "consumption_avg": stats.get("kwh_100km"),
+            "range_winter": stats.get("winter", {}).get("reichweite_km"),
+            "dc_charges_count": self.dc_total or None,
+            "dc_charges": self.dc_charges[-10:] or None,
+            "dc_curve": self.dc_curve,
+            "load_spread_mv": (load.get("letzte") or {}).get("spreizung_mv"),
+            "load_last": load.get("letzte"),
+            "load_history": load.get("spreizung") or None,
+            "load_weak_cells": weak,
+            "load_weak_cells_count": len(weak) if load.get("n", 0) >= insights.LOAD_MIN_CAPTURES else None,
+            "load_captures": load.get("n"),
+        }
+
+    def _session_end(self, now: datetime) -> None:
+        """The car was switched off (or the connection ended): close trip, charge and tyre trip."""
+        events = self.tracker.session_ended(now)
+        if self.tyres.finish() is not None:
+            self.tyre_check, new = self.tyres.analyze(now)
+            for ev in new:
+                events.append(("reifen", ev))
+        self._handle_events(events)
+
+    def _insights(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "fahrt" and (rec := insights.trip_record(data)) is not None:
+            self.trip_stats = (self.trip_stats + [rec])[-insights.KEEP_TRIPS:]
+        elif kind == "ladung" and data.get("typ") == "dc_schnell":
+            curve = (self.tracker.last_charge or {}).get("kurve") or []
+            self.dc_charges = (self.dc_charges + [insights.dc_summary(data, curve)])[-insights.KEEP_DC:]
+            self.dc_total += 1
+            step = max(1, len(curve) // 100)
+            self.dc_curve = curve[::step]
 
     def _handle_events(self, events: list[tuple[str, dict[str, Any]]]) -> None:
         for kind, data in events:
+            self._insights(kind, data)
             self.hass.bus.async_fire(f"{DOMAIN}_{kind}", data)
             _LOGGER.info("Leaf %s: %s", kind, data)
         self._merge(self._tracking_values())
@@ -731,7 +837,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _save(self) -> None:
         skip = ("power_on", "last_trip", "last_charge", "dtc_codes", "dtc_units", "ecu_ident",
                 "charge_full_at", "charge_full_attrs", "charge_efficiency", "wallbox_kw", "wallbox_kwh",
-                "capacity_measurements", "consumption_samples")
+                "capacity_measurements", "consumption_samples", "tyre_check", "consumption_stats", "dc_charges",
+                "dc_curve", "load_last", "load_history", "load_weak_cells")
         keep = {k: v for k, v in self.data.items() if k not in skip}
         self._store.async_delay_save(
             lambda: {
@@ -742,6 +849,14 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "cell_stats": self.cell_stats,
                 "scan": self.scan,
                 "broadcasts": self.broadcasts,
+                "tyres": self.tyres.as_dict(),
+                "tyre_check": self.tyre_check,
+                "trip_stats": self.trip_stats,
+                "dc_charges": self.dc_charges,
+                "dc_total": self.dc_total,
+                "dc_curve": self.dc_curve,
+                "load_stats": self.load_stats,
+                "rest_cells": self.rest_cells,
             },
             30,
         )

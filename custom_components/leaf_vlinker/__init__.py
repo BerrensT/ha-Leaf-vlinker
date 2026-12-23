@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 
 from .coordinator import LeafCoordinator
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON, Platform.DEVICE_TRACKER]
 
 type LeafConfigEntry = ConfigEntry[LeafCoordinator]
 

@@ -20,7 +20,7 @@ async def async_setup_entry(
     async_add_entities([LeafConnected(c), LeafAwake(c), LeafProblem(c), LeafHot(c), LeafFlag(c, "trip_active", "mdi:car-arrow-right"), LeafFlag(c, "charge_active", "mdi:ev-station"),
                         LeafFlag(c, "ac_on", "mdi:air-conditioner"), LeafFlag(c, "rear_heater", "mdi:car-defrost-rear"),
                         LeafFlag(c, "eco_mode", "mdi:leaf"), LeafFlag(c, "e_pedal", "mdi:car-brake-low-pressure"),
-                        LeafDtc(c), LeafInsulation(c)])
+                        LeafDtc(c), LeafInsulation(c), LeafTyreLeak(c)])
 
 
 class LeafConnected(LeafEntity, BinarySensorEntity):
@@ -142,3 +142,21 @@ class LeafInsulation(LeafEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         return {"isolationswert": self.coordinator.data.get("insulation_raw"), **(self.coordinator.data.get("insulation_attrs") or {})}
+
+
+class LeafTyreLeak(LeafEntity, BinarySensorEntity):
+    """On when one tyre slowly loses air compared with the other three (trip averages at 20 °C)."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_icon = "mdi:car-tire-alert"
+
+    def __init__(self, coordinator: LeafCoordinator) -> None:
+        super().__init__(coordinator, "tyre_leak")
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.coordinator.data.get("tyre_leak")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {k: v for k, v in (self.coordinator.data.get("tyre_check") or {}).items() if v is not None}

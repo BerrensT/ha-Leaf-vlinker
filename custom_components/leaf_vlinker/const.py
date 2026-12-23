@@ -31,6 +31,13 @@ AFTERRUN_DELAY = 10  # s
 # itself reports AC charging on Type 2 (the wallbox is shared with another car)
 DEFAULT_WALLBOX_ENERGY_ENTITY = "sensor.evcc_wallbox_charged_energy"
 DEFAULT_WALLBOX_POWER_ENTITY = "sensor.evcc_wallbox_charge_power"
+# "Leaf zu Hause": ESP logger status (ESPHome binary_sensor "Verbunden") and how long the
+# Victron battery monitor may stay silent before the car counts as away
+CONF_ESP_STATUS_ENTITY = "esp_status_entity"
+DEFAULT_ESP_STATUS_ENTITY = "binary_sensor.leaf_obd_verbunden"
+CONF_ESP_MOVING_ENTITY = "esp_moving_entity"
+DEFAULT_ESP_MOVING_ENTITY = "binary_sensor.leaf_obd_fahrt"
+HOME_STALE_S = 300
 DEFAULT_START_DELAY = 30  # s after the car woke up
 DEFAULT_INTERVAL = 60  # s between battery reads while awake
 DEFAULT_NOMINAL_VOLTAGE = 360.0  # 96s NMC pack, used for kWh estimates

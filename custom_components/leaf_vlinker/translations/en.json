@@ -362,6 +362,21 @@
       },
       "can_broadcasts": {
         "name": "CAN broadcasts (ESP)"
+      },
+      "consumption_avg": {
+        "name": "Consumption by conditions"
+      },
+      "range_winter": {
+        "name": "Winter range"
+      },
+      "dc_charges_count": {
+        "name": "Fast charges"
+      },
+      "load_spread_mv": {
+        "name": "Cell spread under load"
+      },
+      "load_weak_cells_count": {
+        "name": "Weak cells under load"
       }
     },
     "binary_sensor": {
@@ -400,6 +415,9 @@
       },
       "insulation_warning": {
         "name": "Isolation abnormal"
+      },
+      "tyre_leak": {
+        "name": "Tyre losing air"
       }
     },
     "button": {
@@ -408,6 +426,11 @@
       },
       "full_scan": {
         "name": "Full read-out"
+      }
+    },
+    "device_tracker": {
+      "at_home": {
+        "name": "At home"
       }
     }
   }

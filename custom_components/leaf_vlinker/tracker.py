@@ -176,6 +176,9 @@ class Tracker:
     def _trip_energy(trip: dict[str, Any], d: dict[str, Any], now: datetime) -> None:
         p = d.get("hv_power")
         h = _integrate(trip, d, now)
+        if d.get("ambient_temp") is not None:
+            _add(trip, "t_sum", d["ambient_temp"])
+            _add(trip, "t_n", 1)
         if p is not None:
             trip["max_kw"] = round(max(trip.get("max_kw", 0.0), -p), 2)
             trip["max_regen"] = round(max(trip.get("max_regen", 0.0), p), 2)
@@ -237,6 +240,8 @@ class Tracker:
                 min_spannung=trip.get("min_v"),
                 erfasst_prozent=round(min(100.0, trip["sek"] / max(1.0, data["dauer_min"] * 60) * 100)),
             )
+        if trip.get("t_n"):
+            data["temp_aussen"] = round(trip["t_sum"] / trip["t_n"], 1)
             if data["erfasst_prozent"] >= 80 and start["soc"] is not None and end["soc"] is not None:
                 cap = self._add_capacity(ende, net, start["soc"] - end["soc"], "fahrt")
                 if cap:

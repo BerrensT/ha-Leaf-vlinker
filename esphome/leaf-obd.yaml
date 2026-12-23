@@ -115,6 +115,10 @@ binary_sensor:
     device_class: problem
     entity_category: diagnostic
     lambda: return id(leaf).tx_blocked();
+  - platform: template
+    name: Fährt
+    icon: mdi:car-arrow-right
+    lambda: return id(leaf).moving();
 
 text_sensor:
   - platform: template
