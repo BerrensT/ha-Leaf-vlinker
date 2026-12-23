@@ -24,6 +24,7 @@ from .const import (
     DEFAULT_WALLBOX_ENERGY_ENTITY,
     DEFAULT_WALLBOX_POWER_ENTITY,
     AFTERRUN_AWAKE_CURRENT,
+    GATE_CHARGE_CURRENT,
     AFTERRUN_DELAY,
     AFTERRUN_WINDOW,
     CONF_GATE_CURRENT_ENTITY,
@@ -147,7 +148,21 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False  # no information -> never risk waking the car
         limit = self._opt(CONF_GATE_VOLTAGE_OFF if keep else CONF_GATE_VOLTAGE_ON,
                           DEFAULT_GATE_VOLTAGE_OFF if keep else DEFAULT_GATE_VOLTAGE_ON)
-        return v >= float(limit)
+        if v >= float(limit):
+            return True
+        # With a nearly full 12 V battery the DC/DC only holds ~13.1 V. Current flowing
+        # INTO the battery still proves it runs (READY or charging), so the car is awake.
+        floor = float(self._opt(CONF_GATE_VOLTAGE_OFF, DEFAULT_GATE_VOLTAGE_OFF))
+        return v >= floor and self._dcdc_charging()
+
+    def _dcdc_charging(self) -> bool:
+        st = self.hass.states.get(self.current_entity)
+        if st is None or st.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return False
+        try:
+            return float(st.state) >= GATE_CHARGE_CURRENT
+        except ValueError:
+            return False
 
     @property
     def current_entity(self) -> str:

@@ -24,6 +24,7 @@ DEFAULT_GATE_VOLTAGE_OFF = 12.9
 # 12 V current shows the car is still awake on its own (never wakes a sleeping car)
 DEFAULT_GATE_CURRENT_ENTITY = "sensor.leaf_12v_strom"
 AFTERRUN_WINDOW = 300  # s
+GATE_CHARGE_CURRENT = 0.3  # A into the 12 V battery = DC/DC running = car on (READY/charging)
 AFTERRUN_AWAKE_CURRENT = -0.1  # A; a sleeping Leaf draws < 0.1 A (shunt shows 0.0)
 AFTERRUN_DELAY = 10  # s
 # wallbox (evcc) for charging losses and charger efficiency; only used while the Leaf

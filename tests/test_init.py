@@ -378,3 +378,32 @@ async def test_new_values_from_esp_record(hass: HomeAssistant, fake_elm) -> None
     assert _st(hass, "binary_sensor.leaf_akku_isolation_auffallig") == "unknown"  # needs 5 days first
     assert _st(hass, "sensor.leaf_akku_voll_geladen_um") == "unknown"  # old record, not charging
     assert float(_st(hass, "sensor.leaf_akku_12v_spannung_auto")) == pytest.approx(13.06, abs=0.01)
+
+
+async def test_gate_opens_on_dcdc_current_with_full_12v_battery(hass: HomeAssistant, fake_elm) -> None:
+    """Full 12 V battery: DC/DC holds only ~13.08 V, but current flows into the battery."""
+    hass.states.async_set(V, "12.4")
+    hass.states.async_set(A, "0.0")
+    with patch("custom_components.leaf_vlinker.coordinator.DEFAULT_START_DELAY", 0):
+        await _setup(hass)
+        hass.states.async_set(V, "13.08")  # below 13.2, no current yet -> stays asleep
+        for _ in range(3):
+            await hass.async_block_till_done()
+        assert fake_elm.instances == []
+        hass.states.async_set(A, "0.43")  # DC/DC charging the 12 V battery = car is on
+        for _ in range(6):
+            await hass.async_block_till_done()
+        assert len(fake_elm.instances) == 1
+        assert "battery" in fake_elm.instances[0].requests
+
+
+async def test_gate_ignores_current_below_floor(hass: HomeAssistant, fake_elm) -> None:
+    """Positive current with a low voltage (e.g. external charger) never opens the gate."""
+    hass.states.async_set(V, "12.4")
+    hass.states.async_set(A, "0.0")
+    with patch("custom_components.leaf_vlinker.coordinator.DEFAULT_START_DELAY", 0):
+        await _setup(hass)
+        hass.states.async_set(A, "1.2")
+        for _ in range(3):
+            await hass.async_block_till_done()
+        assert fake_elm.instances == []
