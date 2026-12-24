@@ -15,8 +15,12 @@ from .route_geo import Point, bearing, headwind, interpolate, project, simplify_
 from .route_model import VehicleProfile, charge_session, drive_heating, segment_energy
 from .route_optimizer import Node, Params, Profile, optimize, soc_needed_direct
 
-MOTORWAY_KMH = 85  # OSRM speed from which a stretch counts as motorway (cruise speed applies)
-UNKNOWN_POWER_KW = 50  # OSM often has no power value; fast chargers with these plugs are mostly 50 kW
+MOTORWAY_KMH = (
+    85  # OSRM speed from which a stretch counts as motorway (cruise speed applies)
+)
+UNKNOWN_POWER_KW = (
+    50  # OSM often has no power value; fast chargers with these plugs are mostly 50 kW
+)
 CHARGE_EFFICIENCY = 0.92  # station → battery (for costs)
 
 
@@ -140,8 +144,16 @@ async def build_profile(
     # weather along the route at the time the car passes
     dep = req.departure or datetime.now(timezone.utc)
     nwx = max(1, min(10, int(total / 60) + 1))
-    wx_idx = sorted({round(i * (len(spts) - 1) / max(1, nwx - 1)) for i in range(nwx)}) if nwx > 1 else [0]
-    days = int((dep - datetime.now(timezone.utc)).total_seconds() // 86400) + 2 + int(t_cum[-1] // 24)
+    wx_idx = (
+        sorted({round(i * (len(spts) - 1) / max(1, nwx - 1)) for i in range(nwx)})
+        if nwx > 1
+        else [0]
+    )
+    days = (
+        int((dep - datetime.now(timezone.utc)).total_seconds() // 86400)
+        + 2
+        + int(t_cum[-1] // 24)
+    )
     key = f"{[spts[i] for i in wx_idx]}{days}"
     wx = (weather_cache or {}).get(key) if weather_cache is not None else None
     if wx is None:
@@ -150,7 +162,9 @@ async def build_profile(
             weather_cache.clear()
             weather_cache[key] = wx
     if wx is None:
-        warnings.append(f"Wetterprognose nicht verfügbar – mit {req.ambient_fallback:.0f} °C ohne Wind gerechnet.")
+        warnings.append(
+            f"Wetterprognose nicht verfügbar – mit {req.ambient_fallback:.0f} °C ohne Wind gerechnet."
+        )
 
     ambient, wind_from, wind_ms, rain = [], [], [], []
     for k in range(len(spts)):
@@ -175,25 +189,42 @@ async def build_profile(
     for k in range(1, len(samples)):
         d = samples[k] - samples[k - 1]
         course = bearing(spts[k - 1], spts[k])
-        head = headwind(course, wind_from[k], wind_ms[k]) * 0.6  # 10 m wind → car height
+        head = (
+            headwind(course, wind_from[k], wind_ms[k]) * 0.6
+        )  # 10 m wind → car height
         hw.append(head)
         e = segment_energy(
-            req.vehicle, d, speed[k], dh_m=elev[k] - elev[k - 1], temp_c=ambient[k], headwind_ms=head,
-            wet=rain[k] >= 0.2, payload_kg=req.payload_kg, batt_temp_c=batt,
+            req.vehicle,
+            d,
+            speed[k],
+            dh_m=elev[k] - elev[k - 1],
+            temp_c=ambient[k],
+            headwind_ms=head,
+            wet=rain[k] >= 0.2,
+            payload_kg=req.payload_kg,
+            batt_temp_c=batt,
         )
         batt = drive_heating(req.vehicle, batt, ambient[k], max(0.0, e), d / speed[k])
         cum_e.append(cum_e[-1] + e * req.consumption_factor)
-    return RouteProfile(spts, samples, cum_e, t_cum, ambient, elev, hw, rain, speed), warnings
+    return RouteProfile(
+        spts, samples, cum_e, t_cum, ambient, elev, hw, rain, speed
+    ), warnings
 
 
-def _loop_charger(seq: list[tuple[float, Point, dict[str, Any] | None]], legs_km: list[float], total_km: float) -> dict[str, Any] | None:
+def _loop_charger(
+    seq: list[tuple[float, Point, dict[str, Any] | None]],
+    legs_km: list[float],
+    total_km: float,
+) -> dict[str, Any] | None:
     """The first charger whose leg to or from it is much longer than expected (turning loop)."""
     marks = [(0.0, None)] + [(s, c) for s, _, c in seq] + [(total_km, None)]
     if len(legs_km) != len(marks) - 1:
         return None
     for k, leg in enumerate(legs_km):
         (s0, c0), (s1, c1) = marks[k], marks[k + 1]
-        allow = max(0.0, s1 - s0) + 2.0 * sum(c["detour_km"] for c in (c0, c1) if c) + 4.0
+        allow = (
+            max(0.0, s1 - s0) + 2.0 * sum(c["detour_km"] for c in (c0, c1) if c) + 4.0
+        )
         if leg > allow * 1.05:
             return c1 or c0
     return None
@@ -204,7 +235,9 @@ def _hour_value(arr: list[Any], h: int, default: float) -> float:
     return default if v is None else float(v)
 
 
-def _thin(cands: list[dict[str, Any]], window_km: float = 10.0, per_window: int = 3) -> list[dict[str, Any]]:
+def _thin(
+    cands: list[dict[str, Any]], window_km: float = 10.0, per_window: int = 3
+) -> list[dict[str, Any]]:
     buckets: dict[int, list[dict[str, Any]]] = {}
     for c in cands:
         buckets.setdefault(int(c["s_km"] // window_km), []).append(c)
@@ -220,7 +253,9 @@ def _match(op: str, names: list[str]) -> bool:
     return any(n.strip().lower() and n.strip().lower() in o for n in names)
 
 
-def place_chargers(req: PlanRequest, prof: RouteProfile, chargers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def place_chargers(
+    req: PlanRequest, prof: RouteProfile, chargers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """Position every charger along the route and drop the unusable ones."""
     out = []
     for c in chargers:
@@ -240,7 +275,9 @@ def place_chargers(req: PlanRequest, prof: RouteProfile, chargers: list[dict[str
         d["detour_km"] = off * 1.4 + 0.3
         d["detour_min"] = d["detour_km"] / 40.0 * 60.0 + 1.0
         d["power_used_kw"] = power
-        d["preferred"] = bool(req.prefer_operators) and _match(name_op, req.prefer_operators)
+        d["preferred"] = bool(req.prefer_operators) and _match(
+            name_op, req.prefer_operators
+        )
         out.append(d)
     return out
 
@@ -260,8 +297,15 @@ def _nodes(prof: RouteProfile, cands: list[dict[str, Any]]) -> list[Node]:
         if idx <= 0 or idx >= len(prof.s) - 1:
             continue
         out.append(
-            Node(idx=idx, s=prof.s[idx], power_kw=c["power_used_kw"], detour_km=c["detour_km"],
-                 detour_min=c["detour_min"], preferred=c["preferred"], ref=c)
+            Node(
+                idx=idx,
+                s=prof.s[idx],
+                power_kw=c["power_used_kw"],
+                detour_km=c["detour_km"],
+                detour_min=c["detour_min"],
+                preferred=c["preferred"],
+                ref=c,
+            )
         )
     return out
 
@@ -280,7 +324,9 @@ def _params(req: PlanRequest, cap: float, batt: float, relax: bool = False) -> P
     )
 
 
-def _largest_gap(prof: RouteProfile, cands: list[dict[str, Any]]) -> tuple[float, float]:
+def _largest_gap(
+    prof: RouteProfile, cands: list[dict[str, Any]]
+) -> tuple[float, float]:
     marks = sorted([0.0] + [c["s_km"] for c in cands] + [prof.s[-1]])
     best = (0.0, 0.0)
     for a, b in zip(marks, marks[1:]):
@@ -296,7 +342,9 @@ def apple_maps_url(lat: float, lon: float, name: str = "") -> str:
     return f"https://maps.apple.com/?daddr={lat:.6f},{lon:.6f}&dirflg=d{q}"
 
 
-async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], PlanState]:
+async def plan_trip(
+    api: RouteApi, req: PlanRequest
+) -> tuple[dict[str, Any], PlanState]:
     cap = req.capacity_kwh or req.vehicle.usable_kwh
     exclude = [a for a in req.avoid if a in ("motorway", "toll", "ferry")]
     waypoints = [req.start.point] + [v.point for v in req.via] + [req.destination.point]
@@ -306,7 +354,9 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
         raise PlanError(str(err)) from err
     warnings: list[str] = []
     if exclude and not route.get("excluded"):
-        warnings.append("Der Routing-Dienst konnte Autobahn/Maut/Fähre nicht ausschließen – Route ohne diese Einschränkung.")
+        warnings.append(
+            "Der Routing-Dienst konnte Autobahn/Maut/Fähre nicht ausschließen – Route ohne diese Einschränkung."
+        )
     weather_cache: dict[str, Any] = {}
     prof, w = await build_profile(api, req, route, weather_cache)
     warnings += w
@@ -319,14 +369,18 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
         raw = []
         try:  # alternatives for the map even without a planned stop
             line = [prof.points[i] for i in simplify_to(prof.points, 300)]
-            raw, cw = await api.chargers(line, req.search_radius_km, req.vehicle.connector)
+            raw, cw = await api.chargers(
+                line, req.search_radius_km, req.vehicle.connector
+            )
             warnings += cw
         except RouteApiError as err:
             warnings.append(str(err))
     else:
         line = [prof.points[i] for i in simplify_to(prof.points, 300)]
         try:
-            raw, cw = await api.chargers(line, req.search_radius_km, req.vehicle.connector)
+            raw, cw = await api.chargers(
+                line, req.search_radius_km, req.vehicle.connector
+            )
         except RouteApiError as err:
             raise PlanError(str(err)) from err
         warnings += cw
@@ -337,13 +391,17 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
     sol = optimize(req.vehicle, opt_prof, nodes, _params(req, cap, batt0))
     relaxed = False
     if sol is None:
-        sol = optimize(req.vehicle, opt_prof, nodes, _params(req, cap, batt0, relax=True))
+        sol = optimize(
+            req.vehicle, opt_prof, nodes, _params(req, cap, batt0, relax=True)
+        )
         relaxed = sol is not None
     if sol is None:
         a, b = _largest_gap(prof, cands)
         plug = "CHAdeMO" if req.vehicle.connector == "chademo" else "CCS"
         if req.soc_start < direct_need and not cands:
-            raise PlanError(f"Keine {plug}-Schnelllader (≥ {req.min_power_kw:.0f} kW) entlang der Route gefunden.")
+            raise PlanError(
+                f"Keine {plug}-Schnelllader (≥ {req.min_power_kw:.0f} kW) entlang der Route gefunden."
+            )
         raise PlanError(
             f"Nicht machbar: zwischen km {a:.0f} und km {b:.0f} gibt es keinen {plug}-Schnelllader "
             f"(≥ {req.min_power_kw:.0f} kW), die Lücke ist zu groß für den Akku."
@@ -361,15 +419,20 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
             prof2 = prof
             break
         via_s = [project(prof.points, prof.s, v.point)[0] for v in req.via]
-        seq: list[tuple[float, Point, dict[str, Any] | None]] = [(s, v.point, None) for s, v in zip(via_s, req.via)]
+        seq: list[tuple[float, Point, dict[str, Any] | None]] = [
+            (s, v.point, None) for s, v in zip(via_s, req.via)
+        ]
         seq += [(c["s_km"], (c["lat"], c["lon"]), c) for c in stop_cands]
         seq.sort(key=lambda x: x[0])
         try:
             route2 = await api.route(
-                [req.start.point] + [p for _, p, _ in seq] + [req.destination.point], exclude if route.get("excluded") else None
+                [req.start.point] + [p for _, p, _ in seq] + [req.destination.point],
+                exclude if route.get("excluded") else None,
             )
         except RouteApiError:
-            warnings.append("Feinroute über die Ladesäulen nicht abrufbar – Umwege geschätzt.")
+            warnings.append(
+                "Feinroute über die Ladesäulen nicht abrufbar – Umwege geschätzt."
+            )
             prof2 = prof
             break
         culprit = _loop_charger(seq, route2.get("legs_km") or [], prof.s[-1])
@@ -381,9 +444,13 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
             break
         bad.add(culprit["id"])
         nodes = [nd for nd in nodes if nd.ref["id"] not in bad]
-        retry = optimize(req.vehicle, opt_prof, nodes, _params(req, cap, batt0, relaxed))
+        retry = optimize(
+            req.vehicle, opt_prof, nodes, _params(req, cap, batt0, relaxed)
+        )
         if retry is None:
-            warnings.append(f"{culprit['name']} ist nur mit Umweg erreichbar (andere Fahrtrichtung?) – bitte prüfen.")
+            warnings.append(
+                f"{culprit['name']} ist nur mit Umweg erreichbar (andere Fahrtrichtung?) – bitte prüfen."
+            )
             prof2, _ = await build_profile(api, req, route2, weather_cache)
             break
         sol = retry
@@ -392,12 +459,24 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
 
     result, state = simulate(req, prof2, cap, batt0, list(sol.stops), cands, relaxed)
     # home charging advice (what a higher start SOC would bring)
-    adv: dict[str, Any] = {"soc_fuer_direkt": round(direct_need, 0), "direkt_moeglich": direct_need <= 100}
+    adv: dict[str, Any] = {
+        "soc_fuer_direkt": round(direct_need, 0),
+        "direkt_moeglich": direct_need <= 100,
+    }
     if sol.stops and req.soc_start < 100:
-        full = optimize(req.vehicle, opt_prof, nodes, Params(**{**_params(req, cap, batt0, relaxed).__dict__, "soc_start": 100.0}))
+        full = optimize(
+            req.vehicle,
+            opt_prof,
+            nodes,
+            Params(
+                **{**_params(req, cap, batt0, relaxed).__dict__, "soc_start": 100.0}
+            ),
+        )
         if full is not None:
             adv["stopps_bei_100"] = len(full.stops)
-            adv["minuten_gespart_bei_100"] = max(0, round(sol.total_min - full.total_min))
+            adv["minuten_gespart_bei_100"] = max(
+                0, round(sol.total_min - full.total_min)
+            )
     result["laden_vor_abfahrt"] = adv
     result["warnungen"] = warnings + result["warnungen"]
     state.chargers = raw
@@ -444,7 +523,9 @@ def simulate(
                 trace.append([round(prof.s[k], 1), round(soc, 1)])
         e_leg = prof.cum_e[idx] - prof.cum_e[prev]
         h_leg = prof.cum_t[idx] - prof.cum_t[prev]
-        batt = drive_heating(req.vehicle, batt, prof.ambient[idx], max(0.0, e_leg), h_leg)
+        batt = drive_heating(
+            req.vehicle, batt, prof.ambient[idx], max(0.0, e_leg), h_leg
+        )
         t_h += h_leg
         if n == len(marks) - 1:
             break
@@ -457,10 +538,14 @@ def simulate(
         need = max(target + e_next / cap * 100.0, 3.0 + peak / cap * 100.0)
         depart = min(max_soc, max(need, st.soc_depart))
         if need > max_soc + 0.5:
-            warnings.append(f"Etappe nach {c['name']} ist knapp: Ankunft unter {target:.0f} %.")
+            warnings.append(
+                f"Etappe nach {c['name']} ist knapp: Ankunft unter {target:.0f} %."
+            )
         arrive = soc
         if arrive < min_c - 1.0:
-            warnings.append(f"Achtung: {c['name']} wird nur mit {arrive:.0f} % erreicht.")
+            warnings.append(
+                f"Achtung: {c['name']} wird nur mit {arrive:.0f} % erreicht."
+            )
         ch = charge_session(req.vehicle, arrive, depart, cap, batt, c["power_used_kw"])
         cost = ch.kwh / CHARGE_EFFICIENCY * req.price_kwh
         arrive_t = dep + timedelta(hours=t_h)
@@ -499,15 +584,21 @@ def simulate(
                 "akku_temp_abfahrt": round(ch.temp_end, 1),
                 "temperatur_begrenzt": ch.limited_by_temp,
                 "apple_maps": apple_maps_url(c["lat"], c["lon"], c["name"]),
-                "alternativen": _alternatives(cands, c, prof, soc, cap),
+                "alternativen": _alternatives(
+                    cands, c, prof, soc, cap, req.min_soc_charger
+                ),
             }
         )
         stop_socs.append((round(arrive, 1), round(depart, 1)))
         if ch.limited_by_temp and ch.temp_end >= 35:
             hint = " (Rapidgate)" if req.vehicle.rapidgate else ""
-            warnings.append(f"Stopp {n + 1}: Akku warm ({batt:.0f} → {ch.temp_end:.0f} °C), Laden gedrosselt{hint}.")
+            warnings.append(
+                f"Stopp {n + 1}: Akku warm ({batt:.0f} → {ch.temp_end:.0f} °C), Laden gedrosselt{hint}."
+            )
         elif ch.limited_by_temp and batt < 15 and ch.minutes >= 10:
-            warnings.append(f"Stopp {n + 1}: Akku kalt ({batt:.0f} °C), Laden anfangs langsamer.")
+            warnings.append(
+                f"Stopp {n + 1}: Akku kalt ({batt:.0f} °C), Laden anfangs langsamer."
+            )
         batt = ch.temp_end
         soc = depart
         trace.append([round(prof.s[idx], 1), round(soc, 1)])
@@ -529,9 +620,19 @@ def simulate(
         "erstellt": datetime.now(timezone.utc).isoformat(),
         "abfahrt": dep.isoformat(),
         "ankunft": dest_t.isoformat(),
-        "start": {"name": req.start.label, "lat": req.start.point[0], "lon": req.start.point[1]},
-        "ziel": {"name": req.destination.label, "lat": req.destination.point[0], "lon": req.destination.point[1]},
-        "zwischenziele": [{"name": v.label, "lat": v.point[0], "lon": v.point[1]} for v in req.via],
+        "start": {
+            "name": req.start.label,
+            "lat": req.start.point[0],
+            "lon": req.start.point[1],
+        },
+        "ziel": {
+            "name": req.destination.label,
+            "lat": req.destination.point[0],
+            "lon": req.destination.point[1],
+        },
+        "zwischenziele": [
+            {"name": v.label, "lat": v.point[0], "lon": v.point[1]} for v in req.via
+        ],
         "km": round(km, 1),
         "fahrzeit_min": round(prof.cum_t[-1] * 60),
         "ladezeit_min": round(charge_total),
@@ -547,15 +648,22 @@ def simulate(
         "akku_temp_ziel": round(batt, 1),
         "stopps": out_stops,
         "soc_verlauf": trace,
-        "hoehe": [[round(prof.s[k], 1), round(prof.elev[k])] for k in range(0, len(prof.s), elev_step)],
-        "geometrie": [[round(prof.points[i][0], 5), round(prof.points[i][1], 5)] for i in geo_idx],
+        "hoehe": [
+            [round(prof.s[k], 1), round(prof.elev[k])]
+            for k in range(0, len(prof.s), elev_step)
+        ],
+        "geometrie": [
+            [round(prof.points[i][0], 5), round(prof.points[i][1], 5)] for i in geo_idx
+        ],
         "wetter": {
             "temp_min": round(min(prof.ambient), 1),
             "temp_max": round(max(prof.ambient), 1),
             "gegenwind_max_ms": round(max(prof.wind), 1),
             "regen": any(r >= 0.2 for r in prof.rain),
         },
-        "apple_maps": out_stops[0]["apple_maps"] if out_stops else apple_maps_url(*req.destination.point, req.destination.label),
+        "apple_maps": out_stops[0]["apple_maps"]
+        if out_stops
+        else apple_maps_url(*req.destination.point, req.destination.label),
         "einstellungen": {
             "min_soc_lader": req.min_soc_charger,
             "min_soc_ziel": req.min_soc_dest,
@@ -569,26 +677,50 @@ def simulate(
             "preis_kwh": req.price_kwh,
         },
         "ladesaeulen_karte": [
-            {"name": c["name"], "lat": c["lat"], "lon": c["lon"], "kw": round(c["power_kw"]) if c["power_known"] else None}
+            {
+                "name": c["name"],
+                "lat": c["lat"],
+                "lon": c["lon"],
+                "kw": round(c["power_kw"]) if c["power_known"] else None,
+            }
             for c in sorted(cands, key=lambda c: c["s_km"])[:150]
         ],
         "warnungen": warnings,
     }
-    state = PlanState(prof, [prof.s[i] for i in stop_idx], stop_socs, cap, req.consumption_factor, [])
+    state = PlanState(
+        prof, [prof.s[i] for i in stop_idx], stop_socs, cap, req.consumption_factor, []
+    )
     return result, state
 
 
-def _alternatives(cands: list[dict[str, Any]], chosen: dict[str, Any], prof: RouteProfile, soc_arrive: float, cap: float) -> list[dict[str, Any]]:
+def _alternatives(
+    cands: list[dict[str, Any]],
+    chosen: dict[str, Any],
+    prof: RouteProfile,
+    soc_arrive: float,
+    cap: float,
+    min_soc: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Up to three reachable chargers near a planned stop (arrival at least the charger minimum)."""
     s0 = next((c["s_km"] for c in cands if c["id"] == chosen["id"]), None)
     if s0 is None:
         return []
     near = [c for c in cands if c["id"] != chosen["id"] and abs(c["s_km"] - s0) <= 25]
-    near.sort(key=lambda c: (abs(c["s_km"] - s0) / 10 - (c["power_used_kw"] / 50), c["detour_km"]))
+    near.sort(
+        key=lambda c: (
+            abs(c["s_km"] - s0) / 10 - (c["power_used_kw"] / 50),
+            c["detour_km"],
+        )
+    )
     out = []
     i0 = _index_at(prof, s0)
-    for c in near[:3]:
+    for c in near:
+        if len(out) >= 3:
+            break
         i = _index_at(prof, c["s_km"])
         soc = soc_arrive - (prof.cum_e[i] - prof.cum_e[i0]) / cap * 100.0
+        if soc < min_soc:
+            continue
         out.append(
             {
                 "name": c["name"],
@@ -604,7 +736,9 @@ def _alternatives(cands: list[dict[str, Any]], chosen: dict[str, Any], prof: Rou
     return out
 
 
-def remaining_from(state: PlanState, s_now: float, soc_now: float | None, live_factor: float) -> dict[str, Any]:
+def remaining_from(
+    state: PlanState, s_now: float, soc_now: float | None, live_factor: float
+) -> dict[str, Any]:
     """Prediction from the current position: SOC at the next stop and at the destination."""
     prof = state.profile
     i_now = _index_at(prof, s_now)
@@ -613,9 +747,17 @@ def remaining_from(state: PlanState, s_now: float, soc_now: float | None, live_f
     out["rest_fahr_h"] = max(0.0, prof.cum_t[-1] - prof.cum_t[i_now])
     if soc_now is None:
         return out
+
     def soc_at(s: float) -> float:
         j = _index_at(prof, s)
-        return soc_now - (prof.cum_e[j] - prof.cum_e[i_now]) * live_factor / state.capacity_kwh * 100.0
+        return (
+            soc_now
+            - (prof.cum_e[j] - prof.cum_e[i_now])
+            * live_factor
+            / state.capacity_kwh
+            * 100.0
+        )
+
     if nxt:
         out["soc_naechster_stopp"] = round(soc_at(nxt[0]), 1)
         out["km_naechster_stopp"] = round(nxt[0] - s_now, 1)
