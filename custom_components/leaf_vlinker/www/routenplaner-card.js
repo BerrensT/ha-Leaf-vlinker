@@ -2,7 +2,7 @@
  * Planung mit Ladestopps für Leaf (CHAdeMO) und MG4 (CCS), Karte, Ladestand-Verlauf, Live-Fahrt.
  * Karte: type: custom:routenplaner-card  (optional: entity: sensor.routenplaner_status)
  */
-const RP_VERSION = "1.0.0";
+const RP_VERSION = "1.0.1";
 // Leaflet comes with the integration (served by Home Assistant itself), CDN only as fallback
 const LEAFLET_LOCAL = "/leaf_vlinker_static/leaflet/";
 const LEAFLET_CDN = "https://unpkg.com/leaflet@1.9.4/dist/";
@@ -369,7 +369,7 @@ class RoutenplanerCard extends HTMLElement {
       <div id="chart"></div>
       <div class="msg">Abfahrt ${dayhm(p.abfahrt)} mit ${num(p.soc_start)} %${p.fahrzeug === "leaf" ? " (BMS)" : ""} · Akku ${num(p.kapazitaet_kwh, 1)} kWh · Verbrauchsfaktor ${num(p.einstellungen.verbrauchsfaktor)} %</div>
       ${stops || `<div class="msg">✅ Kein Ladestopp nötig.</div>`}
-      <div class="msg" style="opacity:.6">Daten: OpenStreetMap (Route, Ladesäulen), Open-Meteo (Höhe, Wetter). Ladezeiten sind Schätzungen. Belegung der Säulen ist nicht bekannt.</div>`;
+      <div class="msg" style="opacity:.6">Daten: OpenStreetMap (Route), OCPDB/Bundesnetzagentur bzw. OpenStreetMap (Ladesäulen, Belegung wo gemeldet), Open-Meteo (Höhe, Wetter). Ladezeiten sind Schätzungen.</div>`;
     this._chart(p);
     this._drawMap(p);
   }
@@ -379,7 +379,8 @@ class RoutenplanerCard extends HTMLElement {
     return `<div class="stop">
       <div class="t"><span class="n">${s.nr}</span><div><span class="name">${esc(s.name)}</span>
         ${s.temperatur_begrenzt ? `<span class="tag">${s.akku_temp_abfahrt >= 35 ? "warm, gedrosselt" : "kalt, langsamer"}</span>` : ""}
-        ${s.nur_kunden ? `<span class="tag">nur Kunden</span>` : ""}</div></div>
+        ${s.nur_kunden ? `<span class="tag">nur Kunden</span>` : ""}
+        ${s.live ? `<span class="tag" style="background:${s.live.frei ? "rgba(67,160,71,.3)" : "rgba(244,67,54,.3)"}">jetzt ${s.live.frei}/${s.live.gesamt} frei</span>` : ""}</div></div>
       <div class="meta">km ${num(s.km)} (+${num(s.km_seit_vorher)}) · an ${hm(s.ankunft)} · ab ${hm(s.abfahrt)} · ${s.leistung_kw ? s.leistung_kw + " kW" : "Leistung unbekannt"} · ${s.anschluesse}× ${esc(p.stecker)}</div>
       <div class="meta"><b>${num(s.soc_ankunft)} % → ${num(s.soc_abfahrt)} %</b> in ${s.lade_min} min (${num(s.lade_kwh, 1)} kWh, Ø ${s.mittel_kw} kW, ≈ ${num(s.kosten_eur, 2)} €) · Akku ${num(s.akku_temp_ankunft)} → ${num(s.akku_temp_abfahrt)} °C</div>
       <div class="bar"><i style="left:${Math.max(0, s.soc_ankunft)}%;width:${Math.max(1, s.soc_abfahrt - s.soc_ankunft)}%"></i></div>

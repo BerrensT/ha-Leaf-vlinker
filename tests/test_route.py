@@ -234,3 +234,31 @@ async def test_resume_after_restart(hass: HomeAssistant, hass_storage):
         await hass.async_block_till_done()
         await hass.services.async_call(DOMAIN, "route_stop", {}, blocking=True)
         assert hass.states.get("sensor.routenplaner_status").state == "geplant"
+
+
+def test_ocpdb_parsing_and_status():
+    from custom_components.leaf_vlinker.route_api import ocpdb_status, parse_ocpdb, resample_line
+
+    loc = {
+        "id": "42", "name": "Rastanlage Montabaur", "city": "Montabaur", "operator": {"name": "EnBW"},
+        "coordinates": {"latitude": 50.43, "longitude": 7.83}, "opening_times": {"twentyfourseven": True},
+        "evses": [
+            {"status": "AVAILABLE", "connectors": [{"standard": "CHADEMO", "max_electric_power": 50000}, {"standard": "IEC_62196_T2_COMBO", "max_electric_power": 150000}]},
+            {"status": "CHARGING", "connectors": [{"standard": "IEC_62196_T2_COMBO", "max_electric_power": 300000}]},
+            {"status": "AVAILABLE", "connectors": [{"standard": "IEC_62196_T2", "max_electric_power": 22000}]},
+        ],
+    }
+    leaf = parse_ocpdb(loc, "chademo")
+    assert leaf["power_kw"] == 50 and leaf["count"] == 1 and leaf["id"] == "ocpdb:42" and leaf["opening_hours"] == "24/7"
+    mg = parse_ocpdb(loc, "ccs")
+    assert mg["power_kw"] == 300 and mg["count"] == 2
+    assert mg["live"] == {"gesamt": 2, "frei": 1, "belegt": 1, "defekt": 0, "live": True}
+    assert "(EnBW)" in mg["name"]
+    # AC only → not a fast charger for either car
+    assert parse_ocpdb({"id": 1, "coordinates": {"latitude": 50, "longitude": 8}, "evses": [{"connectors": [{"standard": "IEC_62196_T2"}]}]}, "ccs") is None
+    # all plugs broken → skipped
+    broken = {"id": 2, "coordinates": {"latitude": 50, "longitude": 8}, "evses": [{"status": "OUTOFORDER", "connectors": [{"standard": "CHADEMO"}]}]}
+    assert parse_ocpdb(broken, "chademo") is None
+    assert ocpdb_status(broken, "chademo")["defekt"] == 1
+    pts = resample_line([(50.0, 8.0), (51.0, 8.0)], 6.0)
+    assert 19 <= len(pts) <= 21

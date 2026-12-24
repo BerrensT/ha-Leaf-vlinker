@@ -168,9 +168,10 @@ Akkuwerten.
 * Verbrauch je Kilometer aus Physik: Tempo (Reisetempo Autobahn einstellbar), Steigungen
   (Höhenprofil Open-Meteo), Wetter zur Durchfahrtszeit (Temperatur, Gegenwind, Regen),
   Heizung/Wärmepumpe, Zuladung, kalter Akku. Verbrauchsfaktor lernt aus jeder Fahrt.
-* Ladesäulen entlang der Route aus OpenStreetMap: Leaf nur **CHAdeMO**, MG4 **CCS**,
-  Mindestleistung, Betreiber bevorzugen/ausschließen. Optional Open Charge Map (API-Schlüssel)
-  für mehr Säulen und den Betriebsstatus.
+* Ladesäulen entlang der Route aus der Open ChargePoint DataBase (OCPDB: Ladesäulenregister
+  der Bundesnetzagentur + Live-Status vieler Betreiber), Ersatz OpenStreetMap: Leaf nur
+  **CHAdeMO**, MG4 **CCS**, Mindestleistung, Betreiber bevorzugen/ausschließen, komplett
+  defekte Säulen fallen raus. Optional Open Charge Map (API-Schlüssel).
 * Optimierung der Stopps auf kürzeste Gesamtzeit (Fahren + Umweg + Laden), lädt nur so weit
   wie nötig oder mehr, wenn es an schnellen Säulen Zeit spart; „Weniger Stopps“ einstellbar.
 * Ladekurven je Auto; beim Leaf mit **Rapidgate**: Akkutemperatur (Startwert vom vLinker/ESP)
@@ -183,7 +184,8 @@ Akkuwerten.
 * Standort (MG4: SAIC, Leaf: iPhone) und Ladestand alle 30 s gegen den Plan; misst den echten
   Verbrauch und rechnet damit weiter.
 * Plant automatisch neu, wenn der Ladestand nicht reicht, ein Stopp überflüssig wird, die
-  Route verlassen wurde oder Open Charge Map die nächste Säule als außer Betrieb meldet.
+  Route verlassen wurde oder die nächste Säule (ab 60 km vorher alle 5 min geprüft) außer
+  Betrieb oder zweimal hintereinander komplett belegt ist.
 * Push mit Apple-Karten-Link: Fahrt gestartet, Ladestopp in 10 km, neue Ladeplanung,
   „genug geladen – weiterfahren“, angekommen. Live-Aktivität (Sperrbildschirm/CarPlay).
 * Nach HA-Neustart läuft eine aktive Fahrt weiter.
@@ -195,7 +197,7 @@ Aktionen: `route_plan`, `route_start`, `route_stop`, `route_replan`, `route_clea
 Ladestand bei Ankunft, Ankunft, Restkilometer, Nächster Ladestopp, Ladestand am nächsten
 Stopp, Ladestopps; Knöpfe Fahrt starten/beenden, Neu planen.
 
-Grenzen: Belegung der Säulen ist ohne kostenpflichtige Dienste nicht bekannt; Ladezeiten und
+Grenzen: Belegung gibt es nur für Betreiber, die sie an die Mobilithek melden; Ladezeiten und
 Verbrauch sind Modellwerte, die mit jeder überwachten Fahrt genauer werden.
 
 ## Installation

@@ -3,7 +3,8 @@
 - Routing: OSRM on the FOSSGIS server (routing.openstreetmap.de), fallback OSRM demo
 - Addresses: Nominatim (OpenStreetMap)
 - Elevation + weather forecast: Open-Meteo
-- Chargers: OpenStreetMap via Overpass; Open Charge Map when an API key is set
+- Chargers: Open ChargePoint DataBase (OCPDB: Bundesnetzagentur register + live status of many
+  operators), OpenStreetMap via Overpass as fallback, Open Charge Map when an API key is set
 """
 
 from __future__ import annotations
@@ -34,6 +35,12 @@ OVERPASS_SERVERS = (
 )
 CHARGER_CACHE_S = 6 * 3600
 _CHARGER_CACHE: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
+OCPDB = "https://api.ocpdb.de/api/public/v1/locations"
+OCPDB_STANDARD = {"chademo": "CHADEMO", "ccs": "IEC_62196_T2_COMBO"}
+OCPDB_STEP_KM = 6.0
+OCPDB_RADIUS_M = 4000
+OCPDB_OUT = ("OUTOFORDER", "INOPERATIVE", "REMOVED", "PLANNED")
+OCPDB_BUSY = ("CHARGING", "BLOCKED", "RESERVED")
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ELEVATION = "https://api.open-meteo.com/v1/elevation"
 OCM = "https://api.openchargemap.io/v3/poi"
@@ -174,9 +181,14 @@ class RouteApi:
         warnings: list[str] = []
         osm: list[dict[str, Any]] = []
         try:
-            osm = await self.chargers_osm(line, radius_km, connector)
+            osm = await self.chargers_ocpdb(line, radius_km, connector)
         except RouteApiError as err:
-            warnings.append(str(err))
+            _LOGGER.warning("OCPDB: %s", err)
+        if not osm:
+            try:
+                osm = await self.chargers_osm(line, radius_km, connector)
+            except RouteApiError as err:
+                warnings.append(str(err))
         ocm: list[dict[str, Any]] = []
         if self._ocm_key:
             try:
@@ -239,6 +251,58 @@ class RouteApi:
         if len(_CHARGER_CACHE) > 20:
             _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
         return result
+
+    async def chargers_ocpdb(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+        """Radius queries every few km along the route (the API has no corridor filter)."""
+        centers = resample_line(line, OCPDB_STEP_KM)
+        radius = int(max(OCPDB_RADIUS_M, radius_km * 1000 + 1000))
+        key = ("ocpdb", connector, radius, tuple((round(p[0], 3), round(p[1], 3)) for p in centers))
+        hit = _CHARGER_CACHE.get(key)
+        if hit and time.monotonic() - hit[0] < CHARGER_CACHE_S:
+            return [dict(c) for c in hit[1]]
+        sem = asyncio.Semaphore(5)
+        failures = 0
+
+        async def one(p: Point) -> list[dict[str, Any]]:
+            nonlocal failures
+            async with sem:
+                for attempt in range(2):
+                    try:
+                        data = await self._get(
+                            OCPDB, {"lat": f"{p[0]:.5f}", "lon": f"{p[1]:.5f}", "radius": radius, "limit": 1000}, timeout=40
+                        )
+                        return data.get("items", []) if isinstance(data, dict) else []
+                    except (aiohttp.ClientError, TimeoutError, RouteApiError, ValueError) as err:
+                        if attempt:
+                            _LOGGER.debug("OCPDB-Abfrage fehlgeschlagen: %s", err)
+                        await asyncio.sleep(1.5)
+                failures += 1
+                return []
+
+        results = await asyncio.gather(*(one(p) for p in centers))
+        if failures > len(centers) * 0.3:
+            raise RouteApiError(f"Ladesäulen-Datenbank OCPDB antwortet nicht zuverlässig ({failures}/{len(centers)} Fehler)")
+        found: dict[str, dict[str, Any]] = {}
+        for items in results:
+            for loc in items:
+                c = parse_ocpdb(loc, connector)
+                if c:
+                    found[c["id"]] = c
+        out = list(found.values())
+        _CHARGER_CACHE[key] = (time.monotonic(), [dict(c) for c in out])
+        if len(_CHARGER_CACHE) > 20:
+            _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
+        return out
+
+    async def ocpdb_live(self, charger_id: str, connector: str) -> dict[str, Any] | None:
+        """Live state of one OCPDB location: free/busy/out of order of the matching plugs."""
+        if not charger_id.startswith("ocpdb:"):
+            return None
+        try:
+            loc = await self._get(f"{OCPDB}/{charger_id.split(':', 1)[1]}", timeout=20)
+        except (aiohttp.ClientError, TimeoutError, RouteApiError, ValueError):
+            return None
+        return ocpdb_status(loc, connector) if isinstance(loc, dict) else None
 
     async def chargers_ocm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
@@ -377,6 +441,95 @@ def parse_ocm(poi: dict[str, Any], connector: str) -> dict[str, Any] | None:
         "customers_only": False,
         "ocm_id": int(poi["ID"]),
         "operational": status,
+    }
+
+
+def resample_line(line: list[Point], step_km: float) -> list[Point]:
+    """Points every step_km along a polyline (first and last included)."""
+    if not line:
+        return []
+    out = [line[0]]
+    since = 0.0  # km since the last emitted point
+    for a, b in zip(line, line[1:]):
+        seg = haversine(a, b)
+        pos = 0.0
+        while seg > 0 and since + (seg - pos) >= step_km:
+            pos += step_km - since
+            f = pos / seg
+            out.append((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f))
+            since = 0.0
+        since += seg - pos
+    if haversine(out[-1], line[-1]) > step_km / 3:
+        out.append(line[-1])
+    return out
+
+
+def _ocpdb_matching(loc: dict[str, Any], connector: str) -> list[tuple[dict[str, Any], float | None]]:
+    std = OCPDB_STANDARD[connector]
+    out = []
+    for e in loc.get("evses") or []:
+        power = None
+        ok = False
+        for c in e.get("connectors") or []:
+            if c.get("standard") == std:
+                ok = True
+                w = c.get("max_electric_power")
+                if w:
+                    kw = float(w) / 1000.0 if float(w) > 1000 else float(w)
+                    power = kw if power is None else max(power, kw)
+        if ok:
+            out.append((e, power))
+    return out
+
+
+def ocpdb_status(loc: dict[str, Any], connector: str) -> dict[str, Any]:
+    plugs = _ocpdb_matching(loc, connector)
+    st = [str(e.get("status") or "UNKNOWN").upper() for e, _ in plugs]
+    known = [s for s in st if s not in ("UNKNOWN", "STATIC")]
+    return {
+        "gesamt": len(st),
+        "frei": sum(1 for s in st if s == "AVAILABLE"),
+        "belegt": sum(1 for s in st if s in OCPDB_BUSY),
+        "defekt": sum(1 for s in st if s in OCPDB_OUT),
+        "live": bool(known),
+    }
+
+
+def parse_ocpdb(loc: dict[str, Any], connector: str) -> dict[str, Any] | None:
+    plugs = _ocpdb_matching(loc, connector)
+    if not plugs:
+        return None
+    coords = loc.get("coordinates") or {}
+    lat = coords.get("latitude", coords.get("lat"))
+    lon = coords.get("longitude", coords.get("lon"))
+    if lat is None or lon is None:
+        return None
+    status = ocpdb_status(loc, connector)
+    if status["gesamt"] and status["defekt"] == status["gesamt"]:
+        return None  # every matching plug is out of order
+    powers = [p for _, p in plugs if p]
+    power = max(powers) if powers else None
+    operator = (loc.get("operator") or {}).get("name") or ""
+    name = loc.get("name") or operator or "Ladesäule"
+    if operator and operator.lower() not in name.lower():
+        name = f"{name} ({operator})"
+    ot = loc.get("opening_times") or {}
+    return {
+        "id": f"ocpdb:{loc.get('id')}",
+        "source": "OCPDB",
+        "lat": float(lat),
+        "lon": float(lon),
+        "name": name,
+        "operator": operator,
+        "city": loc.get("city") or "",
+        "power_kw": power,
+        "power_known": power is not None,
+        "count": len(plugs),
+        "opening_hours": "24/7" if ot.get("twentyfourseven") else "",
+        "customers_only": False,
+        "ocm_id": None,
+        "operational": None,
+        "live": status if status["live"] else None,
     }
 
 

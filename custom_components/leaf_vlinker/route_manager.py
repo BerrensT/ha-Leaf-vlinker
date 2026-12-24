@@ -582,6 +582,28 @@ class RouteManager:
                     reason = f"{stops[nxt]['name']} meldet „außer Betrieb“"
                     exclude = [stops[nxt]["id"]]
                     trip["excluded"] = list(set(trip.get("excluded", []) + exclude))
+        # live occupancy of the next charger (OCPDB: many operators publish it, by law/AFIR)
+        if reason is None and nxt is not None and now - trip.get("last_live_check", 0) > 300:
+            km_to = pred.get("km_naechster_stopp", 999)
+            if km_to <= 60:
+                trip["last_live_check"] = now
+                conn = "chademo" if plan.get("stecker") == "CHAdeMO" else "ccs"
+                live = await self.api.ocpdb_live(stops[nxt]["id"], conn)
+                if live is not None and live.get("live"):
+                    stops[nxt]["live"] = live
+                    if live["gesamt"] and live["defekt"] >= live["gesamt"]:
+                        reason = f"{stops[nxt]['name']} ist außer Betrieb"
+                        exclude = [stops[nxt]["id"]]
+                    elif live["frei"] == 0 and live["belegt"] > 0 and km_to <= 30:
+                        trip["busy_count"] = trip.get("busy_count", 0) + 1
+                        if trip["busy_count"] >= 2:
+                            reason = f"{stops[nxt]['name']} ist belegt ({live['belegt']}/{live['gesamt']})"
+                            exclude = [stops[nxt]["id"]]
+                    else:
+                        trip["busy_count"] = 0
+                    if exclude:
+                        trip["excluded"] = list(set(trip.get("excluded", []) + exclude))
+                        trip["busy_count"] = 0
         # heads-up before the next stop
         if nxt is not None and "km_naechster_stopp" in pred and pred["km_naechster_stopp"] <= 10:
             tag = f"bald:{stops[nxt]['id']}"

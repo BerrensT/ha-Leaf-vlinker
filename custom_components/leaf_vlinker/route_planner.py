@@ -444,6 +444,7 @@ def simulate(
                 "quelle": c["source"],
                 "ocm_id": c.get("ocm_id"),
                 "nur_kunden": c.get("customers_only", False),
+                "live": c.get("live"),
                 "oeffnungszeiten": c.get("opening_hours", ""),
                 "km": round(prof.s[idx], 1),
                 "km_seit_vorher": round(prof.s[idx] - prof.s[prev], 1),
