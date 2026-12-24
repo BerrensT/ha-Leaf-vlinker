@@ -7,7 +7,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import LeafConfigEntry
+from .route_entities import route_buttons
+from . import LeafConfigEntry, is_route_entry
 from .coordinator import LeafCoordinator
 from .entity import LeafEntity
 
@@ -15,6 +16,9 @@ from .entity import LeafEntity
 async def async_setup_entry(
     hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
+    if is_route_entry(entry):
+        async_add_entities(route_buttons(entry.runtime_data))  # type: ignore[arg-type]
+        return
     async_add_entities([LeafPollButton(entry.runtime_data), LeafScanButton(entry.runtime_data)])
 
 

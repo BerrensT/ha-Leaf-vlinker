@@ -157,6 +157,47 @@ Byte-Positionen: canair (philipkocanda/canair, MIT), OBDb Nissan-Leaf, Battery-E
 `dtc_titles.py` stammen aus dem canair-Profil (MIT License, Copyright (c) 2025-2026 The canair
 contributors).
 
+## Neu in 0.8.0: Routenplaner mit Ladeplanung (Leaf + MG4)
+
+Ein zweiter Eintrag der Integration („Routenplaner (Leaf + MG4) einrichten“ beim Hinzufügen)
+plant Fahrten mit Ladestopps – wie A Better Routeplanner, aber direkt in HA mit den echten
+Akkuwerten.
+
+**Planung vor der Fahrt**
+* Route über OpenStreetMap (OSRM), Zwischenziele, Autobahn/Maut/Fähre meiden, Abfahrtszeit.
+* Verbrauch je Kilometer aus Physik: Tempo (Reisetempo Autobahn einstellbar), Steigungen
+  (Höhenprofil Open-Meteo), Wetter zur Durchfahrtszeit (Temperatur, Gegenwind, Regen),
+  Heizung/Wärmepumpe, Zuladung, kalter Akku. Verbrauchsfaktor lernt aus jeder Fahrt.
+* Ladesäulen entlang der Route aus OpenStreetMap: Leaf nur **CHAdeMO**, MG4 **CCS**,
+  Mindestleistung, Betreiber bevorzugen/ausschließen. Optional Open Charge Map (API-Schlüssel)
+  für mehr Säulen und den Betriebsstatus.
+* Optimierung der Stopps auf kürzeste Gesamtzeit (Fahren + Umweg + Laden), lädt nur so weit
+  wie nötig oder mehr, wenn es an schnellen Säulen Zeit spart; „Weniger Stopps“ einstellbar.
+* Ladekurven je Auto; beim Leaf mit **Rapidgate**: Akkutemperatur (Startwert vom vLinker/ESP)
+  steigt beim Fahren und Laden, warme Akkus laden langsamer. Kalte Akkus ebenso.
+* Ergebnis: Ankunft, Ladestand am Ziel, je Stopp Ankunfts-/Abfahrts-%, Ladezeit, kWh, Kosten,
+  Akkutemperatur, Ausweich-Säulen, Apple-Karten-Link. Hinweis, mit wie viel % man ohne Stopp
+  ankäme; Knopf „Bis Abfahrt zu Hause laden“ setzt den evcc-Abfahrtsplan.
+
+**Während der Fahrt** (Aktion `leaf_vlinker.route_start`)
+* Standort (MG4: SAIC, Leaf: iPhone) und Ladestand alle 30 s gegen den Plan; misst den echten
+  Verbrauch und rechnet damit weiter.
+* Plant automatisch neu, wenn der Ladestand nicht reicht, ein Stopp überflüssig wird, die
+  Route verlassen wurde oder Open Charge Map die nächste Säule als außer Betrieb meldet.
+* Push mit Apple-Karten-Link: Fahrt gestartet, Ladestopp in 10 km, neue Ladeplanung,
+  „genug geladen – weiterfahren“, angekommen. Live-Aktivität (Sperrbildschirm/CarPlay).
+* Nach HA-Neustart läuft eine aktive Fahrt weiter.
+
+**Bedienung**: Karte `custom:routenplaner-card` (Datei und Leaflet liefert die Integration
+selbst unter `/leaf_vlinker_static/routenplaner-card.js`, als Dashboard-Ressource eintragen).
+Aktionen: `route_plan`, `route_start`, `route_stop`, `route_replan`, `route_clear`,
+`route_home_charge`. Sensoren des Geräts „Routenplaner“: Status (Plan als Attribut),
+Ladestand bei Ankunft, Ankunft, Restkilometer, Nächster Ladestopp, Ladestand am nächsten
+Stopp, Ladestopps; Knöpfe Fahrt starten/beenden, Neu planen.
+
+Grenzen: Belegung der Säulen ist ohne kostenpflichtige Dienste nicht bekannt; Ladezeiten und
+Verbrauch sind Modellwerte, die mit jeder überwachten Fahrt genauer werden.
+
 ## Installation
 
 1. Ordner `custom_components/leaf_vlinker` nach `/config/custom_components/` kopieren

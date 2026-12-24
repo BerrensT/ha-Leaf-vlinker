@@ -1,6 +1,9 @@
 {
   "domain": "leaf_vlinker",
   "name": "Leaf Akku (vLinker)",
+  "after_dependencies": [
+    "http"
+  ],
   "bluetooth": [
     {
       "local_name": "vLinker*",
@@ -31,5 +34,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/BerrensT/ha-leaf-vlinker/issues",
   "requirements": [],
-  "version": "0.7.1"
+  "version": "0.8.0"
 }

@@ -36,7 +36,31 @@ from .const import (
     SERVICE_HINTS,
 )
 
+from .route_const import (
+    CONF_LEAF_BATT_TEMP,
+    CONF_LEAF_CAPACITY,
+    CONF_LEAF_CHARGING,
+    CONF_LEAF_POSITION,
+    CONF_LEAF_POSITION_DRIVING,
+    CONF_LEAF_SOC,
+    CONF_LEAF_SOC_FALLBACK,
+    CONF_LIVE_ACTIVITY,
+    CONF_MG4_CAPACITY_KWH,
+    CONF_MG4_CHARGING,
+    CONF_MG4_POSITION,
+    CONF_MG4_SOC,
+    CONF_NOTIFY,
+    CONF_OCM_KEY,
+    CONF_PRICE_AWAY,
+    CONF_WEATHER,
+    ENTRY_KIND,
+    KIND_ROUTE,
+    ROUTE_UNIQUE_ID,
+)
+from .route_const import DEFAULTS as ROUTE_DEFAULTS
+
 MANUAL = "__manual__"
+ROUTE = "__route__"
 
 
 def _gate_schema(values: dict[str, Any]) -> vol.Schema:
@@ -110,6 +134,8 @@ class LeafVlinkerConfigFlow(ConfigFlow, domain=DOMAIN):
             choice = user_input[CONF_ADDRESS]
             if choice == MANUAL:
                 return await self.async_step_manual()
+            if choice == ROUTE:
+                return await self.async_step_route()
             self._address = choice
             self._name = self._found.get(choice, choice)
             await self.async_set_unique_id(choice, raise_on_progress=False)
@@ -123,6 +149,8 @@ class LeafVlinkerConfigFlow(ConfigFlow, domain=DOMAIN):
             self._found[info.address] = f"{info.name} ({info.address}, {info.rssi} dBm)"
         options = [selector.SelectOptionDict(value=a, label=l) for a, l in self._found.items()]
         options.append(selector.SelectOptionDict(value=MANUAL, label="Adresse selbst eingeben"))
+        if ROUTE_UNIQUE_ID not in current:
+            options.append(selector.SelectOptionDict(value=ROUTE, label="Routenplaner (Leaf + MG4) einrichten"))
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
@@ -156,8 +184,51 @@ class LeafVlinkerConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="gate", data_schema=_gate_schema({}))
 
 
+    async def async_step_route(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        await self.async_set_unique_id(ROUTE_UNIQUE_ID, raise_on_progress=False)
+        self._abort_if_unique_id_configured()
+        if user_input is not None:
+            return self.async_create_entry(title="Routenplaner", data={ENTRY_KIND: KIND_ROUTE}, options=user_input)
+        return self.async_show_form(step_id="route", data_schema=_route_schema(dict(ROUTE_DEFAULTS)))
+
+
+def _route_schema(values: dict[str, Any]) -> vol.Schema:
+    def ent(key: str, domain: str | list[str]) -> Any:
+        v = values.get(key, ROUTE_DEFAULTS.get(key))
+        return vol.Optional(key, description={"suggested_value": v} if v else None), selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=domain)
+        )
+
+    fields: dict[Any, Any] = {}
+    for key, domain in (
+        (CONF_LEAF_SOC, "sensor"), (CONF_LEAF_SOC_FALLBACK, "sensor"), (CONF_LEAF_CAPACITY, "sensor"),
+        (CONF_LEAF_BATT_TEMP, "sensor"), (CONF_LEAF_POSITION, ["device_tracker", "person"]),
+        (CONF_LEAF_POSITION_DRIVING, ["device_tracker", "person"]), (CONF_LEAF_CHARGING, ["sensor", "binary_sensor"]),
+        (CONF_MG4_SOC, "sensor"), (CONF_MG4_POSITION, ["device_tracker", "person"]),
+        (CONF_MG4_CHARGING, ["sensor", "binary_sensor"]), (CONF_PRICE_AWAY, ["input_number", "sensor"]),
+        (CONF_WEATHER, "weather"),
+    ):
+        k, sel = ent(key, domain)
+        fields[k] = sel
+    fields[vol.Required(CONF_MG4_CAPACITY_KWH, default=values.get(CONF_MG4_CAPACITY_KWH, 61.7))] = selector.NumberSelector(
+        selector.NumberSelectorConfig(min=30, max=100, step=0.1, unit_of_measurement="kWh", mode=selector.NumberSelectorMode.BOX)
+    )
+    fields[vol.Required(CONF_NOTIFY, default=values.get(CONF_NOTIFY, ROUTE_DEFAULTS[CONF_NOTIFY]))] = selector.TextSelector()
+    fields[vol.Required(CONF_LIVE_ACTIVITY, default=values.get(CONF_LIVE_ACTIVITY, True))] = selector.BooleanSelector()
+    fields[vol.Optional(CONF_OCM_KEY, description={"suggested_value": values.get(CONF_OCM_KEY) or None})] = selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+    )
+    return vol.Schema(fields)
+
+
 class LeafVlinkerOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        route = self.config_entry.data.get(ENTRY_KIND) == KIND_ROUTE
         if user_input is not None:
             return self.async_create_entry(data=user_input)
+        if route:
+            return self.async_show_form(step_id="route", data_schema=_route_schema(dict(self.config_entry.options)))
         return self.async_show_form(step_id="init", data_schema=_gate_schema(dict(self.config_entry.options)))
+
+    async def async_step_route(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self.async_step_init(user_input)

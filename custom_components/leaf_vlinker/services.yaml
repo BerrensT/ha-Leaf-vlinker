@@ -1,0 +1,154 @@
+route_plan:
+  name: Route planen
+  description: Plant eine Route mit Ladestopps für den Leaf (CHAdeMO) oder den MG4 (CCS).
+  fields:
+    vehicle:
+      name: Fahrzeug
+      required: true
+      example: mg4
+      selector:
+        select:
+          options:
+            - label: Nissan Leaf (CHAdeMO)
+              value: leaf
+            - label: MG4 (CCS)
+              value: mg4
+    destination:
+      name: Ziel
+      description: Adresse, Ort, Zonenname, „lat, lon“ oder „Zuhause“.
+      required: true
+      example: Brodenbach
+      selector:
+        text:
+    start:
+      name: Start
+      description: Leer = aktueller Standort des Fahrzeugs.
+      selector:
+        text:
+    via:
+      name: Zwischenziele
+      description: Mehrere mit ; trennen.
+      selector:
+        text:
+    departure:
+      name: Abfahrt
+      description: Leer = jetzt.
+      selector:
+        datetime:
+    start_soc:
+      name: Ladestand bei Abfahrt
+      description: Leer = aktueller Wert aus dem Auto.
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    arrival_soc:
+      name: Ladestand am Ziel mindestens
+      default: 15
+      selector:
+        number:
+          min: 0
+          max: 90
+          unit_of_measurement: "%"
+    charger_min_soc:
+      name: Ankunft an Ladesäulen mindestens
+      default: 10
+      selector:
+        number:
+          min: 0
+          max: 50
+          unit_of_measurement: "%"
+    max_charge_soc:
+      name: Höchstens laden bis
+      selector:
+        number:
+          min: 50
+          max: 100
+          unit_of_measurement: "%"
+    cruise_speed:
+      name: Reisetempo Autobahn
+      selector:
+        number:
+          min: 60
+          max: 180
+          unit_of_measurement: km/h
+    speed_factor:
+      name: Tempo außerhalb der Autobahn
+      default: 100
+      selector:
+        number:
+          min: 70
+          max: 130
+          unit_of_measurement: "%"
+    consumption_factor:
+      name: Verbrauchsfaktor
+      description: Leer = gelernter Wert (100 % = Modell).
+      selector:
+        number:
+          min: 50
+          max: 200
+          unit_of_measurement: "%"
+    payload_kg:
+      name: Zuladung
+      selector:
+        number:
+          min: 0
+          max: 800
+          unit_of_measurement: kg
+    min_charger_power:
+      name: Ladesäulen ab
+      selector:
+        number:
+          min: 10
+          max: 350
+          unit_of_measurement: kW
+    avoid_motorways:
+      name: Autobahnen meiden
+      selector:
+        boolean:
+    avoid_tolls:
+      name: Maut meiden
+      selector:
+        boolean:
+    avoid_ferries:
+      name: Fähren meiden
+      selector:
+        boolean:
+    stop_penalty_min:
+      name: Weniger Stopps bevorzugen
+      description: Minuten, die jeder zusätzliche Stopp „kostet“.
+      selector:
+        number:
+          min: 0
+          max: 60
+          unit_of_measurement: min
+    exclude_operators:
+      name: Betreiber ausschließen
+      description: Mit Komma trennen.
+      selector:
+        text:
+    prefer_operators:
+      name: Betreiber bevorzugen
+      description: Mit Komma trennen.
+      selector:
+        text:
+    start_trip:
+      name: Fahrt gleich starten
+      selector:
+        boolean:
+route_start:
+  name: Fahrt starten
+  description: Überwacht die geplante Fahrt (Ladestand, Standort, Ladesäulen) und plant bei Bedarf neu.
+route_stop:
+  name: Fahrt beenden
+  description: Beendet die Überwachung.
+route_clear:
+  name: Plan löschen
+  description: Entfernt den aktuellen Plan.
+route_replan:
+  name: Neu planen
+  description: Plant vom aktuellen Standort mit dem aktuellen Ladestand neu.
+route_home_charge:
+  name: Vor Abfahrt zu Hause laden
+  description: Setzt in evcc einen Abfahrtsplan mit dem Ladestand, den die Route braucht.

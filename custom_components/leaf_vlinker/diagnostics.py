@@ -6,11 +6,15 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from . import LeafConfigEntry
+from . import LeafConfigEntry, is_route_entry
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: LeafConfigEntry) -> dict[str, Any]:
     c = entry.runtime_data
+    if is_route_entry(entry):
+        opts = {k: ("***" if k == "ocm_api_key" and v else v) for k, v in entry.options.items()}
+        return {"options": opts, "status": c.state, "fehler": c.error, "plan": c.plan, "fahrt": c.trip, "live": c.live,
+                "faktoren": c.factors, "fahrten": c.history[-10:]}
     return {
         "options": dict(entry.options),
         "status": c.status,

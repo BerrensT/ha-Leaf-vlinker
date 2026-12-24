@@ -1,0 +1,379 @@
+"""Route planner: web services (all free, no account needed; Open Charge Map optional).
+
+- Routing: OSRM on the FOSSGIS server (routing.openstreetmap.de), fallback OSRM demo
+- Addresses: Nominatim (OpenStreetMap)
+- Elevation + weather forecast: Open-Meteo
+- Chargers: OpenStreetMap via Overpass; Open Charge Map when an API key is set
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import aiohttp
+
+from .route_geo import Point, encode_polyline, haversine
+
+_LOGGER = logging.getLogger(__name__)
+
+USER_AGENT = "HomeAssistant-Routenplaner/0.8 (custom integration leaf_vlinker)"
+OSRM_SERVERS = (
+    "https://routing.openstreetmap.de/routed-car/route/v1/driving/",
+    "https://router.project-osrm.org/route/v1/driving/",
+)
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+OVERPASS_SERVERS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_ELEVATION = "https://api.open-meteo.com/v1/elevation"
+OCM = "https://api.openchargemap.io/v3/poi"
+
+OSM_SOCKET = {"chademo": "socket:chademo", "ccs": "socket:type2_combo"}
+OCM_CONNECTION = {"chademo": (2,), "ccs": (33,)}
+
+
+class RouteApiError(Exception):
+    """A web service did not answer usefully (message is shown to the user)."""
+
+
+class RouteApi:
+    def __init__(self, session: aiohttp.ClientSession, ocm_key: str | None = None) -> None:
+        self._s = session
+        self._ocm_key = (ocm_key or "").strip() or None
+        self._nominatim_lock = asyncio.Lock()
+
+    async def _get(self, url: str, params: dict[str, Any] | None = None, timeout: float = 30) -> Any:
+        async with self._s.get(
+            url, params=params, headers={"User-Agent": USER_AGENT}, timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as r:
+            if r.status != 200:
+                raise RouteApiError(f"{url.split('/')[2]} antwortet mit HTTP {r.status}")
+            return await r.json(content_type=None)
+
+    # ---------- addresses ----------
+    async def geocode(self, text: str) -> tuple[Point, str]:
+        async with self._nominatim_lock:  # Nominatim: max. 1 request per second
+            data = await self._get(
+                NOMINATIM, {"q": text, "format": "jsonv2", "limit": 1, "accept-language": "de", "addressdetails": 0}
+            )
+            await asyncio.sleep(1.0)
+        if not data:
+            raise RouteApiError(f"Adresse nicht gefunden: {text}")
+        hit = data[0]
+        name = hit.get("display_name") or text
+        short = ", ".join(name.split(", ")[:3])
+        return (float(hit["lat"]), float(hit["lon"])), short
+
+    # ---------- routing ----------
+    async def route(self, points: list[Point], exclude: list[str] | None = None) -> dict[str, Any]:
+        coords = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
+        params = {"overview": "full", "geometries": "geojson", "annotations": "distance,duration", "steps": "false"}
+        if exclude:
+            params["exclude"] = ",".join(exclude)
+        last: Exception | None = None
+        for base in OSRM_SERVERS:
+            for attempt_params in (params, {k: v for k, v in params.items() if k != "exclude"}) if exclude else (params,):
+                try:
+                    data = await self._get(base + coords, attempt_params, timeout=45)
+                except (aiohttp.ClientError, TimeoutError, RouteApiError) as err:
+                    last = err
+                    break
+                if data.get("code") != "Ok" or not data.get("routes"):
+                    last = RouteApiError(f"Keine Route gefunden ({data.get('code')}: {data.get('message', '')})")
+                    continue
+                rt = data["routes"][0]
+                pts = [(c[1], c[0]) for c in rt["geometry"]["coordinates"]]
+                dist: list[float] = []
+                dur: list[float] = []
+                for lg in rt["legs"]:
+                    ann = lg.get("annotation") or {}
+                    dist += ann.get("distance", [])
+                    dur += ann.get("duration", [])
+                if len(dist) != len(pts) - 1:
+                    # no annotation: spread the duration evenly by distance
+                    dist = [haversine(pts[i], pts[i + 1]) * 1000 for i in range(len(pts) - 1)]
+                    total_d = sum(dist) or 1.0
+                    dur = [d / total_d * rt["duration"] for d in dist]
+                return {
+                    "points": pts,
+                    "seg_m": dist,
+                    "seg_s": dur,
+                    "distance_km": rt["distance"] / 1000.0,
+                    "duration_h": rt["duration"] / 3600.0,
+                    "excluded": bool(exclude) and "exclude" in attempt_params,
+                }
+        raise RouteApiError(f"Routing nicht erreichbar: {last}")
+
+    # ---------- elevation ----------
+    async def elevations(self, points: list[Point]) -> list[float] | None:
+        out: list[float] = []
+        try:
+            for k in range(0, len(points), 100):
+                chunk = points[k : k + 100]
+                data = await self._get(
+                    OPEN_METEO_ELEVATION,
+                    {"latitude": ",".join(f"{p[0]:.5f}" for p in chunk), "longitude": ",".join(f"{p[1]:.5f}" for p in chunk)},
+                )
+                out += [float(e) for e in data["elevation"]]
+        except (aiohttp.ClientError, TimeoutError, RouteApiError, KeyError, ValueError, TypeError) as err:
+            _LOGGER.warning("Höhendaten nicht verfügbar: %s", err)
+            return None
+        return out
+
+    # ---------- weather ----------
+    async def weather(self, points: list[Point], days: int) -> list[dict[str, Any]] | None:
+        """Hourly forecast per point: {'time': [epoch], 'temp': [], 'wind': [], 'wind_dir': [], 'rain': []}."""
+        try:
+            data = await self._get(
+                OPEN_METEO_FORECAST,
+                {
+                    "latitude": ",".join(f"{p[0]:.4f}" for p in points),
+                    "longitude": ",".join(f"{p[1]:.4f}" for p in points),
+                    "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m,precipitation",
+                    "wind_speed_unit": "ms",
+                    "timezone": "GMT",
+                    "timeformat": "unixtime",
+                    "forecast_days": max(1, min(16, days)),
+                },
+            )
+        except (aiohttp.ClientError, TimeoutError, RouteApiError) as err:
+            _LOGGER.warning("Wetterprognose nicht verfügbar: %s", err)
+            return None
+        items = data if isinstance(data, list) else [data]
+        out = []
+        try:
+            for it in items:
+                h = it["hourly"]
+                out.append(
+                    {
+                        "time": h["time"],
+                        "temp": h["temperature_2m"],
+                        "wind": h["wind_speed_10m"],
+                        "wind_dir": h["wind_direction_10m"],
+                        "rain": h["precipitation"],
+                    }
+                )
+        except (KeyError, TypeError) as err:
+            _LOGGER.warning("Wetterprognose unlesbar: %s", err)
+            return None
+        return out
+
+    # ---------- chargers ----------
+    async def chargers(self, line: list[Point], radius_km: float, connector: str) -> tuple[list[dict[str, Any]], list[str]]:
+        """All fast chargers with the right plug near the line. Returns (chargers, warnings)."""
+        warnings: list[str] = []
+        osm: list[dict[str, Any]] = []
+        try:
+            osm = await self.chargers_osm(line, radius_km, connector)
+        except RouteApiError as err:
+            warnings.append(str(err))
+        ocm: list[dict[str, Any]] = []
+        if self._ocm_key:
+            try:
+                ocm = await self.chargers_ocm(line, radius_km, connector)
+            except RouteApiError as err:
+                warnings.append(str(err))
+        if not osm and not ocm and warnings:
+            raise RouteApiError("Ladesäulen nicht abrufbar: " + "; ".join(warnings))
+        return merge_chargers(osm, ocm), warnings
+
+    async def chargers_osm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+        tag = OSM_SOCKET[connector]
+        found: dict[str, dict[str, Any]] = {}
+        for k in range(0, max(1, len(line) - 1), 120):
+            chunk = line[k : k + 121]
+            if len(chunk) < 2:
+                chunk = chunk * 2
+            poly = ",".join(f"{p[0]:.5f},{p[1]:.5f}" for p in chunk)
+            q = (
+                f'[out:json][timeout:90];nwr["amenity"="charging_station"]["{tag}"]'
+                f"(around:{int(radius_km * 1000)},{poly});out center tags;"
+            )
+            data = None
+            last: Exception | None = None
+            for server in OVERPASS_SERVERS:
+                try:
+                    async with self._s.post(
+                        server, data={"data": q}, headers={"User-Agent": USER_AGENT}, timeout=aiohttp.ClientTimeout(total=100)
+                    ) as r:
+                        if r.status != 200:
+                            last = RouteApiError(f"Overpass HTTP {r.status}")
+                            continue
+                        data = await r.json(content_type=None)
+                        break
+                except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                    last = err
+            if data is None:
+                raise RouteApiError(f"OpenStreetMap-Ladesäulen nicht abrufbar ({last})")
+            for el in data.get("elements", []):
+                c = parse_osm(el, connector)
+                if c:
+                    found[c["id"]] = c
+        return list(found.values())
+
+    async def chargers_ocm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for k in range(0, max(1, len(line) - 1), 150):
+            chunk = line[k : k + 151]
+            try:
+                data = await self._get(
+                    OCM,
+                    {
+                        "output": "json",
+                        "key": self._ocm_key,
+                        "polyline": encode_polyline(chunk),
+                        "distance": radius_km,
+                        "distanceunit": "KM",
+                        "connectiontypeid": ",".join(str(c) for c in OCM_CONNECTION[connector]),
+                        "maxresults": 1000,
+                        "compact": "false",
+                        "verbose": "false",
+                        "includecomments": "false",
+                    },
+                    timeout=60,
+                )
+            except (aiohttp.ClientError, TimeoutError) as err:
+                raise RouteApiError(f"Open Charge Map nicht erreichbar ({err})") from err
+            for poi in data or []:
+                c = parse_ocm(poi, connector)
+                if c:
+                    found[c["id"]] = c
+        return list(found.values())
+
+    async def ocm_operational(self, ocm_ids: list[int]) -> dict[int, bool]:
+        """Live status from Open Charge Map (only with key); missing = unknown."""
+        if not self._ocm_key or not ocm_ids:
+            return {}
+        try:
+            data = await self._get(
+                OCM,
+                {"output": "json", "key": self._ocm_key, "chargepointid": ",".join(map(str, ocm_ids)), "compact": "false", "verbose": "false"},
+            )
+        except (aiohttp.ClientError, TimeoutError, RouteApiError):
+            return {}
+        out = {}
+        for poi in data or []:
+            st = (poi.get("StatusType") or {}).get("IsOperational")
+            if st is not None:
+                out[int(poi["ID"])] = bool(st)
+        return out
+
+
+_NUM = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kw|w)?", re.I)
+
+
+def parse_power(value: str | None) -> float | None:
+    """'50 kW', '50', '150000 W', '2x50 kW;22 kW' → kW (largest)."""
+    if not value:
+        return None
+    best = None
+    for num, unit in _NUM.findall(value.replace("x", " ")):
+        v = float(num.replace(",", "."))
+        if (unit or "").lower() == "w" or v > 1000:
+            v /= 1000.0
+        if 3 <= v <= 400:
+            best = v if best is None else max(best, v)
+    return best
+
+
+def parse_osm(el: dict[str, Any], connector: str) -> dict[str, Any] | None:
+    t = el.get("tags") or {}
+    tag = OSM_SOCKET[connector]
+    sockets = t.get(tag, "")
+    if sockets.lower() in ("no", "0", ""):
+        return None
+    if t.get("access") in ("private", "no") or "disused:amenity" in t or t.get("operational_status") in ("closed", "out_of_order"):
+        return None
+    lat = el.get("lat") or (el.get("center") or {}).get("lat")
+    lon = el.get("lon") or (el.get("center") or {}).get("lon")
+    if lat is None or lon is None:
+        return None
+    power = parse_power(t.get(f"{tag}:output")) or parse_power(t.get("charging_station:output")) or parse_power(t.get("maxpower"))
+    try:
+        count = int(sockets)
+    except ValueError:
+        count = 1
+    operator = t.get("operator") or t.get("network") or t.get("brand") or ""
+    name = t.get("name") or operator or "Ladesäule"
+    if operator and operator.lower() not in name.lower():
+        name = f"{name} ({operator})"
+    city = t.get("addr:city") or ""
+    return {
+        "id": f"osm:{el.get('type', 'n')[0]}{el.get('id')}",
+        "source": "OpenStreetMap",
+        "lat": float(lat),
+        "lon": float(lon),
+        "name": name,
+        "operator": operator,
+        "city": city,
+        "power_kw": power,
+        "power_known": power is not None,
+        "count": count,
+        "opening_hours": t.get("opening_hours", ""),
+        "customers_only": t.get("access") == "customers",
+        "ocm_id": None,
+        "operational": None,
+    }
+
+
+def parse_ocm(poi: dict[str, Any], connector: str) -> dict[str, Any] | None:
+    addr = poi.get("AddressInfo") or {}
+    wanted = OCM_CONNECTION[connector]
+    conns = [c for c in poi.get("Connections") or [] if c.get("ConnectionTypeID") in wanted]
+    if not conns or addr.get("Latitude") is None:
+        return None
+    status = (poi.get("StatusType") or {}).get("IsOperational")
+    if status is False:
+        return None
+    power = max((c.get("PowerKW") or 0) for c in conns) or None
+    count = sum(c.get("Quantity") or 1 for c in conns)
+    operator = (poi.get("OperatorInfo") or {}).get("Title") or ""
+    if operator.startswith("(Unknown"):
+        operator = ""
+    name = addr.get("Title") or operator or "Ladesäule"
+    if operator and operator.lower() not in name.lower():
+        name = f"{name} ({operator})"
+    return {
+        "id": f"ocm:{poi['ID']}",
+        "source": "Open Charge Map",
+        "lat": float(addr["Latitude"]),
+        "lon": float(addr["Longitude"]),
+        "name": name,
+        "operator": operator,
+        "city": addr.get("Town") or "",
+        "power_kw": float(power) if power else None,
+        "power_known": bool(power),
+        "count": count,
+        "opening_hours": "",
+        "customers_only": False,
+        "ocm_id": int(poi["ID"]),
+        "operational": status,
+    }
+
+
+def merge_chargers(osm: list[dict[str, Any]], ocm: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Same site in both sources (≤ 80 m): keep one, fill gaps from the other."""
+    out = list(osm)
+    for c in ocm:
+        twin = next((o for o in out if haversine((o["lat"], o["lon"]), (c["lat"], c["lon"])) < 0.08), None)
+        if twin is None:
+            out.append(c)
+            continue
+        twin["ocm_id"] = c["ocm_id"]
+        twin["operational"] = c["operational"]
+        if not twin["power_known"] and c["power_known"]:
+            twin["power_kw"], twin["power_known"] = c["power_kw"], True
+        twin["count"] = max(twin["count"], c["count"])
+        if not twin["operator"] and c["operator"]:
+            twin["operator"] = c["operator"]
+    return out
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
