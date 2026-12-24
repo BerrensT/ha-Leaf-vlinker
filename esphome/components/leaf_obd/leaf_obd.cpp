@@ -1486,8 +1486,8 @@ bool LeafObd::sd_open_next_() {
   return true;
 }
 
-void LeafObd::sd_task_(void *arg) {
-  auto *self = static_cast<LeafObd *>(arg);
+/// Mount the TF card. `format` also creates a FAT file system, but only on a card that has none.
+esp_err_t LeafObd::sd_mount_(bool format) {
   spi_bus_config_t bus = {};
   bus.mosi_io_num = GPIO_NUM_15;
   bus.miso_io_num = GPIO_NUM_2;
@@ -1496,23 +1496,21 @@ void LeafObd::sd_task_(void *arg) {
   bus.quadhd_io_num = -1;
   bus.max_transfer_sz = 4096;
   sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-  host.max_freq_khz = 20000;
   gpio_set_pull_mode(GPIO_NUM_2, GPIO_PULLUP_ONLY);
   esp_err_t err = spi_bus_initialize(static_cast<spi_host_device_t>(host.slot), &bus, SPI_DMA_CH_AUTO);
-  if (err == ESP_OK) {
+  if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {  // INVALID_STATE: already set up by an earlier try
     sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot.gpio_cs = GPIO_NUM_13;
     slot.host_id = static_cast<spi_host_device_t>(host.slot);
     esp_vfs_fat_sdmmc_mount_config_t mount = {};
-    mount.format_if_mount_failed = false;  // never format: the card may hold other files
-    mount.max_files = 4;                   // raw log, record writer, record reader, spare
+    mount.format_if_mount_failed = format;  // only after the button: the card may hold other files
+    mount.max_files = 4;                    // raw log, record writer, record reader, spare
     mount.allocation_unit_size = 16 * 1024;
     sdmmc_card_t *card = nullptr;
     // some cards need a moment after power-up or a slower clock: 3 tries before giving up
     for (const int khz : {20000, 10000, 4000}) {
       host.max_freq_khz = khz;
       err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
-      self->sd_error_ = err;
       if (err == ESP_OK || err == ESP_FAIL)  // ESP_FAIL: the card answers, but it has no FAT file system
         break;
       if (err == ESP_ERR_NOT_SUPPORTED)  // some older cards refuse CMD59 (CRC on) in SPI mode
@@ -1520,6 +1518,35 @@ void LeafObd::sd_task_(void *arg) {
       vTaskDelay(pdMS_TO_TICKS(1000));
     }
   }
+  this->sd_error_ = err;
+  return err;
+}
+
+void LeafObd::format_sd() {
+  if (this->sd_state_.load() != 2 || this->sd_error_.load() != ESP_FAIL) {
+    ESP_LOGW(TAG, "SD: not formatted - only a card without a readable file system is ever formatted");
+    return;
+  }
+  this->sd_state_ = 3;
+  if (xTaskCreate(LeafObd::sd_format_task_, "leaf_sdf", 7168, this, 1, nullptr) != pdPASS)
+    this->sd_state_ = 2;
+}
+
+void LeafObd::sd_format_task_(void *arg) {
+  auto *self = static_cast<LeafObd *>(arg);
+  const esp_err_t err = self->sd_mount_(true);
+  if (err == ESP_OK) {
+    self->defer([]() { App.safe_reboot(); });  // the normal start then picks the card up
+  } else {
+    ESP_LOGE(TAG, "SD: formatting failed (%s)", esp_err_to_name(err));
+    self->sd_state_ = 2;
+  }
+  vTaskDelete(nullptr);
+}
+
+void LeafObd::sd_task_(void *arg) {
+  auto *self = static_cast<LeafObd *>(arg);
+  const esp_err_t err = self->sd_mount_(false);
   bool usable = err == ESP_OK;
   if (usable && (!self->sdq_task_init_() || !self->sd_open_next_())) {
     self->sd_error_ = ESP_ERR_INVALID_STATE;  // mounted, but files cannot be written (write protection, full)

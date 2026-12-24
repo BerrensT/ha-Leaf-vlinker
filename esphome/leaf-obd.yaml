@@ -136,6 +136,7 @@ text_sensor:
     lambda: |-
       switch (id(leaf).sd_state()) {
         case 1: return std::string("schreibt");
+        case 3: return std::string("wird formatiert");
         case 2:
           switch (id(leaf).sd_error()) {
             case ESP_ERR_TIMEOUT: return std::string("keine Karte erkannt");
@@ -231,6 +232,12 @@ button:
     entity_category: config
     on_press:
       - lambda: id(leaf).start_hotspot_test();
+  - platform: template
+    name: SD-Karte formatieren   # wirkt nur, wenn die Karte kein lesbares Dateisystem hat
+    icon: mdi:sd
+    entity_category: config
+    on_press:
+      - lambda: id(leaf).format_sd();
   - platform: restart
     name: Neustart
     entity_category: diagnostic

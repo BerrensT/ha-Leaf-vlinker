@@ -102,8 +102,10 @@ class LeafObd : public Component {
   bool moving() const;
   bool dc_charging() const { return this->dc_; }
   uint32_t load_captures() const { return this->captures_; }
-  /// 0 = no card configured, 1 = writing, 2 = card missing or failed
+  /// 0 = no card configured, 1 = writing, 2 = card missing or failed, 3 = being formatted
   uint8_t sd_state() const { return this->sd_state_.load(); }
+  /// create a FAT file system on a card that has none (never touches a readable card), then restart
+  void format_sd();
   /// why the card is not used (ESP_OK while it works): for the status text in HA
   esp_err_t sd_error() const { return this->sd_error_.load(); }
   uint32_t sd_frames() const { return this->sd_frames_; }
@@ -179,6 +181,8 @@ class LeafObd : public Component {
   void sd_handover_(uint32_t now);
   bool sd_open_next_();
   static void sd_task_(void *arg);
+  static void sd_format_task_(void *arg);
+  esp_err_t sd_mount_(bool format);
   FILE *sd_file_{nullptr};
   uint32_t sd_file_no_{0};
   uint32_t sd_file_bytes_{0};
