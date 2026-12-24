@@ -741,7 +741,7 @@ class RouteManager:
                 {"title": title, "message": msg, "data": {
                     "tag": LIVE_TAG, "live_update": True, "progress": done, "progress_max": 100,
                     "progress_bar_color": color, "notification_icon": "mdi:map-marker-path",
-                    "notification_icon_color": color, "url": "/routenplaner", "silent": True,
+                    "notification_icon_color": color, "url": "/routen-planer", "silent": True,
                 }},
                 blocking=False,
             )
