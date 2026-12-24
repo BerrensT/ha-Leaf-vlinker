@@ -1515,6 +1515,8 @@ void LeafObd::sd_task_(void *arg) {
       self->sd_error_ = err;
       if (err == ESP_OK || err == ESP_FAIL)  // ESP_FAIL: the card answers, but it has no FAT file system
         break;
+      if (err == ESP_ERR_NOT_SUPPORTED)  // some older cards refuse CMD59 (CRC on) in SPI mode
+        host.flags |= SDMMC_HOST_FLAG_SPI_IGNORE_DATA_CRC;
       vTaskDelay(pdMS_TO_TICKS(1000));
     }
   }
