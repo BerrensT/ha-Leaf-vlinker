@@ -35,6 +35,7 @@ OVERPASS_SERVERS = (
 )
 CHARGER_CACHE_S = 6 * 3600
 _CHARGER_CACHE: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
+_ELEV_CACHE: dict[tuple[int, int], float] = {}
 OCPDB = "https://api.ocpdb.de/api/public/v1/locations"
 OCPDB_STANDARD = {"chademo": "CHADEMO", "ccs": "IEC_62196_T2_COMBO"}
 OCPDB_STEP_KM = 6.0
@@ -163,18 +164,21 @@ class RouteApi:
 
     # ---------- elevation ----------
     async def elevations(self, points: list[Point]) -> list[float] | None:
-        out: list[float] = []
+        """Elevation per point; cached on a ~200 m grid (routes repeat, Open-Meteo has a quota)."""
+        keys = [(round(p[0] * 500), round(p[1] * 500)) for p in points]
+        missing = list(dict.fromkeys(k for k in keys if k not in _ELEV_CACHE))
         try:
-            for k in range(0, len(points), 100):
-                chunk = points[k : k + 100]
+            for k in range(0, len(missing), 100):
+                chunk = missing[k : k + 100]
                 data = await self._get(
                     OPEN_METEO_ELEVATION,
                     {
-                        "latitude": ",".join(f"{p[0]:.5f}" for p in chunk),
-                        "longitude": ",".join(f"{p[1]:.5f}" for p in chunk),
+                        "latitude": ",".join(f"{c[0] / 500:.4f}" for c in chunk),
+                        "longitude": ",".join(f"{c[1] / 500:.4f}" for c in chunk),
                     },
                 )
-                out += [float(e) for e in data["elevation"]]
+                for c, e in zip(chunk, data["elevation"], strict=True):
+                    _ELEV_CACHE[c] = float(e)
         except (
             aiohttp.ClientError,
             TimeoutError,
@@ -185,7 +189,10 @@ class RouteApi:
         ) as err:
             _LOGGER.warning("Höhendaten nicht verfügbar: %s", err)
             return None
-        return out
+        if len(_ELEV_CACHE) > 200_000:
+            for old in list(_ELEV_CACHE)[:50_000]:
+                del _ELEV_CACHE[old]
+        return [_ELEV_CACHE[k] for k in keys]
 
     # ---------- weather ----------
     async def weather(
