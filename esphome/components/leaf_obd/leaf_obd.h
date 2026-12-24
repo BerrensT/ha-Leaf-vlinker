@@ -27,6 +27,8 @@
 namespace esphome {
 namespace leaf_obd {
 
+enum Fault : uint8_t { FAULT_NONE, FAULT_BUS_OFF, FAULT_NO_ACK, FAULT_ERRORS, FAULT_SILENT };
+
 /// One read-only diagnostic request (ISO-TP over 11-bit CAN).
 struct Request {
   uint16_t tx;
@@ -96,6 +98,10 @@ class LeafObd : public Component {
   /// Transmit lock: set after CAN errors (e.g. CAN-High/Low swapped). Listening goes on.
   bool tx_blocked() const { return this->tx_blocked_; }
   uint8_t failed_boots() const { return this->fail_boots_; }
+  /// 0 = no answer yet, 1 = polling, 2 = pausing after a fault, 3 = transmit lock
+  uint8_t can_state() const { return this->tx_blocked_ ? 3 : (this->sleeping_ ? 2 : (this->any_reply_ ? 1 : 0)); }
+  Fault last_fault() const { return this->fault_; }
+  uint16_t faults() const { return this->faults_; }
   void clear_tx_block();
   bool driving() const { return this->driving_; }
   // driving gear seen in the last cycle, or a strong discharge in the last minute (for "Leaf zu Hause")
@@ -128,7 +134,7 @@ class LeafObd : public Component {
   static uint32_t lowest_heap();
 
  protected:
-  enum class Target : uint8_t { CYCLE, WATCH, CAPTURE };
+  enum class Target : uint8_t { CYCLE, WATCH, CAPTURE, PROBE };
 
   // ---- CAN / ISO-TP
   void on_frame_(const canbus::CanFrame &frame);
@@ -139,6 +145,9 @@ class LeafObd : public Component {
   void check_bus_(uint32_t now);
   void abort_tx_();
   void trip_tx_block_(const char *why);
+  void pause_(uint32_t now, Fault fault);
+  bool probe_due_(uint32_t now) const;
+  void on_probe_(bool answered);
 
   // ---- polling
   void start_cycle_(uint32_t now, bool fast);
@@ -271,9 +280,14 @@ class LeafObd : public Component {
   bool got_power_{false};
   uint16_t cycle_replies_{0};
   uint8_t quiet_cycles_{0};
-  bool sleeping_{false};  // bus did not answer: no sending until traffic is heard
+  bool sleeping_{false};  // bus fault or no answers: polling pauses, only a rare probe is sent
   bool heard_{false};
   uint32_t sleep_since_{0};
+  uint32_t probe_at_{0};
+  uint32_t probe_wait_{5000};
+  uint8_t probes_{0};  // unanswered in a row
+  Fault fault_{FAULT_NONE};
+  uint16_t faults_{0};
 
   // load watch (pack current about once a second while the car is on) and captures
   std::vector<const Request *> extra_;

@@ -79,6 +79,12 @@ static constexpr uint8_t TEST_TRIES = 3;
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
 static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
+// The OBD plug of the ZE1 sits behind a gateway: without a request there is no traffic to hear. A paused
+// logger therefore asks the battery unit once in a while; it only has power while the car is on (pin 8).
+static constexpr uint32_t PROBE_MIN_MS = 5000, PROBE_MAX_MS = 300000;  // 5, 10, 20 ... 300 s
+static constexpr uint8_t PROBE_LIMIT = 10;     // unanswered probes in a row, then only listening
+static constexpr float PROBE_MIN_V12 = 13.0f;  // 12 V battery not being charged: the car is off, stay silent
+static constexpr uint32_t CHECK_GAP_MS = 50;   // no bus check for this long (busy loop): measure again
 static constexpr uint8_t TEC_LIMIT = 96;           // CAN error warning limit
 static constexpr uint8_t FAIL_BOOTS_LIMIT = 3;     // boots without any answer before the lock stays on
 
@@ -341,6 +347,11 @@ void LeafObd::loop() {
     this->extra_.clear();
     this->extra_pos_ = 0;
     this->cap_record_.clear();
+    if (!this->tx_blocked_ && this->probe_due_(now)) {
+      this->probe_at_ = now;
+      this->probes_++;
+      this->send_request_(REQ_PACK, Target::PROBE);
+    }
     return;
   }
   if (this->extra_pos_ < this->extra_.size()) {
@@ -482,16 +493,16 @@ void LeafObd::next_request_() {
                                        std::fabs(this->speed_) > 1.0f);
   if (this->cycle_replies_ > 0) {
     this->quiet_cycles_ = 0;
+    if (!this->sleeping_)
+      this->probe_wait_ = PROBE_MIN_MS;  // a whole cycle went well
     return;
   }
   ESP_LOGD(TAG, "Cycle %u: no answers (car off?)", (unsigned) this->cycle_);
   this->power_on_ = this->dc_ = this->driving_ = false;
   if (++this->quiet_cycles_ >= QUIET_CYCLES && !this->sleeping_ && !this->tx_blocked_) {
     // never keep talking into a bus that does not answer: it could keep units awake
-    this->sleeping_ = true;
-    this->heard_ = false;
-    this->sleep_since_ = millis();
-    ESP_LOGI(TAG, "No answers in %u cycles - sending stops until CAN traffic is heard", (unsigned) QUIET_CYCLES);
+    this->pause_(millis(), FAULT_SILENT);
+    ESP_LOGI(TAG, "No answers in %u cycles - sending pauses", (unsigned) QUIET_CYCLES);
   }
 }
 
@@ -503,6 +514,8 @@ void LeafObd::next_request_() {
 void LeafObd::check_bus_(uint32_t now) {
   if (this->tx_blocked_ || now - this->last_bus_check_ < 10)
     return;
+  if (now - this->last_bus_check_ > CHECK_GAP_MS)
+    this->stuck_since_ = 0;  // the loop was busy elsewhere: a waiting frame now is not the one from before
   this->last_bus_check_ = now;
   bool bus_off = false, stuck = false;
   uint8_t tec = 0;
@@ -529,17 +542,44 @@ void LeafObd::check_bus_(uint32_t now) {
   const bool hung = this->stuck_since_ != 0 && now - this->stuck_since_ >= STUCK_TX_MS;
   if (!bus_off && !hung && !rising)
     return;
+  const Fault fault = bus_off ? FAULT_BUS_OFF : (hung ? FAULT_NO_ACK : FAULT_ERRORS);
   const char *why = bus_off ? "bus-off" : (hung ? "nobody acknowledges" : "error counter");
   this->abort_tx_();
   this->stuck_since_ = 0;
   if (!this->any_reply_) {
+    this->fault_ = fault;
+    this->faults_++;
     this->trip_tx_block_(why);
   } else if (!this->sleeping_) {
-    this->sleeping_ = true;
-    this->heard_ = false;
-    this->sleep_since_ = now;
-    ESP_LOGW(TAG, "CAN fault after answers (%s) - sending pauses until traffic is heard", why);
+    this->pause_(now, fault);
+    ESP_LOGW(TAG, "CAN fault after answers (%s, error counter %u) - sending pauses", why, (unsigned) tec);
   }
+}
+
+void LeafObd::pause_(uint32_t now, Fault fault) {
+  this->sleeping_ = true;
+  this->heard_ = false;
+  this->sleep_since_ = now;
+  this->probe_at_ = now;
+  this->fault_ = fault;
+  this->faults_++;
+}
+
+bool LeafObd::probe_due_(uint32_t now) const {
+  if (this->probes_ >= PROBE_LIMIT || now - this->probe_at_ < this->probe_wait_)
+    return false;
+  return this->v12_at_ == 0 || now - this->v12_at_ >= V12_MAX_AGE_MS || this->v12_v_ >= PROBE_MIN_V12;
+}
+
+void LeafObd::on_probe_(bool answered) {
+  this->probe_wait_ = std::min(this->probe_wait_ * 2, PROBE_MAX_MS);
+  if (!answered)
+    return;
+  this->probes_ = 0;
+  this->sleeping_ = false;
+  this->quiet_cycles_ = 0;
+  this->last_full_ = millis() - this->interval_;  // next cycle right away
+  ESP_LOGI(TAG, "Battery unit answers again - polling resumes");
 }
 
 void LeafObd::abort_tx_() {
@@ -572,6 +612,8 @@ void LeafObd::clear_tx_block() {
   this->quiet_cycles_ = 0;
   this->stuck_since_ = 0;
   this->last_tec_ = 0;
+  this->probes_ = 0;
+  this->probe_wait_ = PROBE_MIN_MS;
   this->last_full_ = millis() - this->interval_;
   ESP_LOGI(TAG, "Transmit lock cleared");
 }
@@ -681,6 +723,11 @@ void LeafObd::finish_request_(bool ok) {
       this->pref_.save(&this->fail_boots_);
       global_preferences->sync();
     }
+  }
+  if (target == Target::PROBE) {
+    this->on_probe_(got);
+    this->rx_buf_.clear();
+    return;
   }
   if (target == Target::WATCH) {
     if (got) {

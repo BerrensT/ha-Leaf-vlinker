@@ -122,6 +122,18 @@ binary_sensor:
 
 text_sensor:
   - platform: template
+    name: CAN-Bus
+    icon: mdi:car-connected
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      static const char *const WHY[] = {"", "Bus aus", "keine Bestätigung", "zu viele Fehler", "keine Antworten"};
+      static const char *const STATE[] = {"wartet auf Antwort", "liest", "Pause", "gesperrt"};
+      std::string s = STATE[id(leaf).can_state()];
+      if (id(leaf).faults() > 0)
+        s += str_sprintf(" (%u Störungen, zuletzt: %s)", (unsigned) id(leaf).faults(), WHY[id(leaf).last_fault()]);
+      return s;
+  - platform: template
     name: Uhr
     icon: mdi:clock-check-outline
     entity_category: diagnostic
