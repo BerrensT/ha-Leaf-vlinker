@@ -61,9 +61,34 @@ LEAF = VehicleProfile(
     aux_base_kw=0.30,
     heat_kw_per_k=0.08,
     aux_max_kw=3.0,
-    dc_curve=[(0, 40), (10, 45), (50, 46), (55, 42), (60, 38), (70, 32), (80, 24), (85, 18), (90, 12), (95, 7), (100, 3)],
+    dc_curve=[
+        (0, 40),
+        (10, 45),
+        (50, 46),
+        (55, 42),
+        (60, 38),
+        (70, 32),
+        (80, 24),
+        (85, 18),
+        (90, 12),
+        (95, 7),
+        (100, 3),
+    ],
     # cold battery charges slowly, hot battery (no active cooling) triggers "Rapidgate"
-    temp_limit=[(-5, 18), (0, 24), (5, 30), (10, 38), (15, 46), (30, 46), (35, 44), (40, 33), (45, 25), (50, 18), (55, 13), (60, 10)],
+    temp_limit=[
+        (-5, 18),
+        (0, 24),
+        (5, 30),
+        (10, 38),
+        (15, 46),
+        (30, 46),
+        (35, 44),
+        (40, 33),
+        (45, 25),
+        (50, 18),
+        (55, 13),
+        (60, 10),
+    ],
     charge_heat_k_per_kwh=0.55,
     drive_heat_k_per_kwh=0.25,
     cool_tau_h=6.0,
@@ -87,9 +112,32 @@ MG4 = VehicleProfile(
     aux_base_kw=0.30,
     heat_kw_per_k=0.07,
     aux_max_kw=3.0,
-    dc_curve=[(0, 90), (5, 110), (10, 125), (20, 135), (40, 132), (50, 115), (60, 100), (70, 85), (80, 65), (85, 45), (90, 30), (95, 18), (100, 6)],
+    dc_curve=[
+        (0, 90),
+        (5, 110),
+        (10, 125),
+        (20, 135),
+        (40, 132),
+        (50, 115),
+        (60, 100),
+        (70, 85),
+        (80, 65),
+        (85, 45),
+        (90, 30),
+        (95, 18),
+        (100, 6),
+    ],
     # liquid-cooled; cold battery limits the power (no manual preconditioning on MY2023)
-    temp_limit=[(-10, 20), (0, 35), (5, 50), (10, 70), (15, 95), (20, 135), (45, 135), (55, 80)],
+    temp_limit=[
+        (-10, 20),
+        (0, 35),
+        (5, 50),
+        (10, 70),
+        (15, 95),
+        (20, 135),
+        (45, 135),
+        (55, 80),
+    ],
     charge_heat_k_per_kwh=0.30,
     drive_heat_k_per_kwh=0.15,
     cool_tau_h=4.0,
@@ -148,8 +196,17 @@ def segment_energy(
     return e_batt
 
 
-def charge_power(p: VehicleProfile, soc: float, batt_temp_c: float, station_kw: float) -> float:
-    return max(1.0, min(lerp_table(p.dc_curve, soc), lerp_table(p.temp_limit, batt_temp_c), station_kw))
+def charge_power(
+    p: VehicleProfile, soc: float, batt_temp_c: float, station_kw: float
+) -> float:
+    return max(
+        1.0,
+        min(
+            lerp_table(p.dc_curve, soc),
+            lerp_table(p.temp_limit, batt_temp_c),
+            station_kw,
+        ),
+    )
 
 
 @dataclass
@@ -190,11 +247,23 @@ def charge_session(
         max_kw = max(max_kw, kw)
         t += e * p.charge_heat_k_per_kwh * (kw / 50.0)
         soc += step
-    return ChargeResult(minutes, kwh, t, kwh / (minutes / 60.0) if minutes else 0.0, max_kw, temp_limited)
+    return ChargeResult(
+        minutes,
+        kwh,
+        t,
+        kwh / (minutes / 60.0) if minutes else 0.0,
+        max_kw,
+        temp_limited,
+    )
 
 
 def soc_after_charge(
-    p: VehicleProfile, soc_from: float, minutes: float, capacity_kwh: float, batt_temp_c: float, station_kw: float
+    p: VehicleProfile,
+    soc_from: float,
+    minutes: float,
+    capacity_kwh: float,
+    batt_temp_c: float,
+    station_kw: float,
 ) -> float:
     """Inverse: SOC reached after a given time (used for live charging estimates)."""
     t, soc, left = batt_temp_c, soc_from, minutes
@@ -210,7 +279,9 @@ def soc_after_charge(
     return min(100.0, soc)
 
 
-def drive_heating(p: VehicleProfile, batt_temp_c: float, ambient_c: float, kwh: float, hours: float) -> float:
+def drive_heating(
+    p: VehicleProfile, batt_temp_c: float, ambient_c: float, kwh: float, hours: float
+) -> float:
     """Battery temperature after driving: warms with the energy drawn, cools towards ambient."""
     if hours <= 0:
         return batt_temp_c
@@ -219,7 +290,9 @@ def drive_heating(p: VehicleProfile, batt_temp_c: float, ambient_c: float, kwh: 
     return cool_down(p, t, ambient_c, hours)
 
 
-def cool_down(p: VehicleProfile, batt_temp_c: float, ambient_c: float, hours: float) -> float:
+def cool_down(
+    p: VehicleProfile, batt_temp_c: float, ambient_c: float, hours: float
+) -> float:
     if hours <= 0:
         return batt_temp_c
     return ambient_c + (batt_temp_c - ambient_c) * math.exp(-hours / p.cool_tau_h)

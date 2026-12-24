@@ -74,19 +74,25 @@ class Solution:
     drive_min: float
     charge_min: float
     detour_km: float = 0.0
-    legs_soc: list[tuple[float, float, float]] = field(default_factory=list)  # (s_from, soc_dep, soc_arr)
+    legs_soc: list[tuple[float, float, float]] = field(
+        default_factory=list
+    )  # (s_from, soc_dep, soc_arr)
 
 
 def _cached_charge(profile: VehicleProfile):
     @lru_cache(maxsize=200_000)
     def run(power: int, soc_from: int, soc_to: int, temp: int, cap10: int):
-        r = charge_session(profile, soc_from / 2, soc_to / 2, cap10 / 10, temp / 2, power)
+        r = charge_session(
+            profile, soc_from / 2, soc_to / 2, cap10 / 10, temp / 2, power
+        )
         return r.minutes, r.kwh, r.temp_end, r.avg_kw, r.limited_by_temp
 
     return run
 
 
-def optimize(vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Params) -> Solution | None:
+def optimize(
+    vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Params
+) -> Solution | None:
     total = len(prof.s) - 1
     start = Node(idx=0, s=0.0)
     dest = Node(idx=total, s=prof.s[-1])
@@ -99,7 +105,10 @@ def optimize(vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Pa
     det_h = [0.0] * n
     for k in range(1, n - 1):
         nd = nodes[k]
-        det_e[k] = segment_energy(vehicle, nd.detour_km, 40, temp_c=prof.ambient[nd.idx]) * p.factor
+        det_e[k] = (
+            segment_energy(vehicle, nd.detour_km, 40, temp_c=prof.ambient[nd.idx])
+            * p.factor
+        )
         det_h[k] = nd.detour_min / 60.0
 
     # running maximum of cumulative energy for the "peak" check (hills on a leg)
@@ -133,11 +142,22 @@ def optimize(vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Pa
     best: list[list[tuple[float, float]]] = [[] for _ in range(n)]
     heap: list[tuple[float, int]] = []
 
-    def push(cost: float, node: int, soc: float, temp: float, parent: int, dep: float, ch: tuple | None, h: float):
+    def push(
+        cost: float,
+        node: int,
+        soc: float,
+        temp: float,
+        parent: int,
+        dep: float,
+        ch: tuple | None,
+        h: float,
+    ):
         for c0, s0 in best[node]:
             if c0 <= cost + 1e-9 and s0 >= soc - 0.25:
                 return
-        best[node] = [(c0, s0) for c0, s0 in best[node] if not (cost <= c0 and soc >= s0 - 0.25)] + [(cost, soc)]
+        best[node] = [
+            (c0, s0) for c0, s0 in best[node] if not (cost <= c0 and soc >= s0 - 0.25)
+        ] + [(cost, soc)]
         labels.append((cost, node, soc, temp, parent, dep, ch, h))
         heapq.heappush(heap, (cost, len(labels) - 1))
 
@@ -170,11 +190,20 @@ def optimize(vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Pa
                 if i > 0:
                     nd = nodes[i]
                     lo, hi = int(soc_a * 2), int(round(d * 2 + 0.49))
-                    ch = charge(int(nd.power_kw), lo, hi, int(temp_a * 2), int(cap * 10))
-                    c_min = ch[0] + p.stop_overhead_min + p.stop_penalty_min - (p.preferred_bonus_min if nd.preferred else 0.0)
+                    ch = charge(
+                        int(nd.power_kw), lo, hi, int(temp_a * 2), int(cap * 10)
+                    )
+                    c_min = (
+                        ch[0]
+                        + p.stop_overhead_min
+                        + p.stop_penalty_min
+                        - (p.preferred_bonus_min if nd.preferred else 0.0)
+                    )
                     temp_d = ch[2]
                 soc_j = d - e / cap * 100.0
-                temp_j = drive_heating(vehicle, temp_d, prof.ambient[nodes[j].idx], max(0.0, e), h)
+                temp_j = drive_heating(
+                    vehicle, temp_d, prof.ambient[nodes[j].idx], max(0.0, e), h
+                )
                 push(cost + c_min + h * 60.0, j, soc_j, temp_j, lid, d, ch, h)
     if goal < 0:
         return None
@@ -198,8 +227,15 @@ def optimize(vehicle: VehicleProfile, prof: Profile, chargers: list[Node], p: Pa
         if i > 0 and ch is not None:
             stops.append(
                 Stop(
-                    node=nodes[i], soc_arrive=soc_a, soc_depart=dep, temp_arrive=temp_a, temp_depart=ch[2],
-                    charge_min=ch[0], charge_kwh=ch[1], avg_kw=ch[3], temp_limited=ch[4],
+                    node=nodes[i],
+                    soc_arrive=soc_a,
+                    soc_depart=dep,
+                    temp_arrive=temp_a,
+                    temp_depart=ch[2],
+                    charge_min=ch[0],
+                    charge_kwh=ch[1],
+                    avg_kw=ch[3],
+                    temp_limited=ch[4],
                 )
             )
             charge_min += ch[0] + p.stop_overhead_min
@@ -220,4 +256,6 @@ def soc_needed_direct(prof: Profile, capacity_kwh: float, min_soc_dest: float) -
     """SOC at departure that reaches the destination without a stop."""
     peak = max(prof.cum_e) - prof.cum_e[0]
     e = prof.cum_e[-1] - prof.cum_e[0]
-    return max(min_soc_dest + e / capacity_kwh * 100.0, FLOOR_SOC + peak / capacity_kwh * 100.0)
+    return max(
+        min_soc_dest + e / capacity_kwh * 100.0, FLOOR_SOC + peak / capacity_kwh * 100.0
+    )

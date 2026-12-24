@@ -274,3 +274,38 @@ def test_ocpdb_parsing_and_status():
     assert ocpdb_status(broken, "chademo")["defekt"] == 1
     pts = resample_line([(50.0, 8.0), (51.0, 8.0)], 6.0)
     assert 19 <= len(pts) <= 21
+
+
+async def test_charger_db_lookup_without_live_query() -> None:
+    """The local charger list answers the corridor search; Overpass is not asked."""
+    from custom_components.leaf_vlinker.route_api import RouteApi
+    from custom_components.leaf_vlinker.route_chargerdb import ChargerDB
+
+    els = [
+        {"type": "node", "id": 1, "lat": 50.30, "lon": 8.00, "tags": {"amenity": "charging_station", "socket:chademo": "1", "socket:chademo:output": "50 kW", "socket:type2_combo": "2", "name": "Beide"}},
+        {"type": "node", "id": 2, "lat": 50.60, "lon": 8.02, "tags": {"amenity": "charging_station", "socket:type2_combo": "4", "socket:type2_combo:output": "300 kW"}},
+        {"type": "way", "id": 3, "center": {"lat": 50.45, "lon": 8.50}, "tags": {"amenity": "charging_station", "socket:chademo": "1"}},
+        {"type": "node", "id": 4, "lat": 50.5, "lon": 8.0, "tags": {"amenity": "charging_station", "socket:chademo": "1", "access": "private"}},
+    ]
+    db = ChargerDB()
+    assert db.set_country("DE", els) == 3
+    db2 = ChargerDB()
+    db2.load(db.dump())
+    line = [(50.0, 8.0), (51.0, 8.0)]
+    assert db2.covers([(50.3, 8.0), (50.6, 8.02)])
+    assert not db2.covers(line)  # 50.0 lies outside the box of the test data
+    ch = db2.near_line(line, 3.0, "chademo")
+    cc = db2.near_line(line, 3.0, "ccs")
+    assert [c["name"] for c in ch] == ["Beide"] and ch[0]["power_kw"] == 50
+    assert sorted(c["id"] for c in cc) == ["osm:n1", "osm:n2"]
+
+    class NoLive(RouteApi):
+        async def chargers_osm(self, *a, **k):
+            raise AssertionError("live query not expected")
+
+        async def chargers_ocpdb(self, *a, **k):
+            return []
+
+    api = NoLive(None, None, db2)
+    found, warns = await api.chargers([(50.3, 8.0), (50.6, 8.02)], 3.0, "ccs")
+    assert len(found) == 2 and not warns

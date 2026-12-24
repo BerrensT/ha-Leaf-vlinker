@@ -168,10 +168,12 @@ Akkuwerten.
 * Verbrauch je Kilometer aus Physik: Tempo (Reisetempo Autobahn einstellbar), Steigungen
   (Höhenprofil Open-Meteo), Wetter zur Durchfahrtszeit (Temperatur, Gegenwind, Regen),
   Heizung/Wärmepumpe, Zuladung, kalter Akku. Verbrauchsfaktor lernt aus jeder Fahrt.
-* Ladesäulen entlang der Route aus der Open ChargePoint DataBase (OCPDB: Ladesäulenregister
-  der Bundesnetzagentur + Live-Status vieler Betreiber), Ersatz OpenStreetMap: Leaf nur
-  **CHAdeMO**, MG4 **CCS**, Mindestleistung, Betreiber bevorzugen/ausschließen, komplett
-  defekte Säulen fallen raus. Optional Open Charge Map (API-Schlüssel).
+* Ladesäulen: eigene lokale Liste aller Schnelllader aus OpenStreetMap für Deutschland und die
+  Nachbarländer (DE, AT, CH, NL, BE, LU, DK, CZ), im Hintergrund geladen und wöchentlich
+  erneuert – die Planung hängt so nicht an den oft überlasteten Overpass-Servern. Außerhalb
+  davon Live-Abfrage. Ergänzt durch die Open ChargePoint DataBase (OCPDB, Ladesäulenregister
+  + Live-Status vieler Betreiber). Leaf nur **CHAdeMO**, MG4 **CCS**, Mindestleistung,
+  Betreiber bevorzugen/ausschließen, defekte Säulen fallen raus. Optional Open Charge Map.
 * Optimierung der Stopps auf kürzeste Gesamtzeit (Fahren + Umweg + Laden), lädt nur so weit
   wie nötig oder mehr, wenn es an schnellen Säulen Zeit spart; „Weniger Stopps“ einstellbar.
 * Ladekurven je Auto; beim Leaf mit **Rapidgate**: Akkutemperatur (Startwert vom vLinker/ESP)

@@ -12,7 +12,10 @@ Point = tuple[float, float]  # (lat, lon)
 def haversine(a: Point, b: Point) -> float:
     """Great-circle distance in km."""
     la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
-    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    h = (
+        math.sin((la2 - la1) / 2) ** 2
+        + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    )
     return 2 * EARTH_KM * math.asin(min(1.0, math.sqrt(h)))
 
 
@@ -32,7 +35,9 @@ def cumulative(points: Sequence[Point]) -> list[float]:
     return out
 
 
-def interpolate(points: Sequence[Point], cum: Sequence[float], s: float, hint: int = 0) -> tuple[Point, int]:
+def interpolate(
+    points: Sequence[Point], cum: Sequence[float], s: float, hint: int = 0
+) -> tuple[Point, int]:
     """Point at distance s (km) along the line; returns (point, segment index)."""
     if s <= 0:
         return points[0], 0
@@ -54,7 +59,13 @@ def _xy(p: Point, lat0: float) -> tuple[float, float]:
     return p[1] * k * math.cos(math.radians(lat0)), p[0] * k
 
 
-def project(points: Sequence[Point], cum: Sequence[float], p: Point, start: int = 0, end: int | None = None) -> tuple[float, float, int]:
+def project(
+    points: Sequence[Point],
+    cum: Sequence[float],
+    p: Point,
+    start: int = 0,
+    end: int | None = None,
+) -> tuple[float, float, int]:
     """Nearest position on the line: (s along line in km, distance to line in km, segment)."""
     end = len(points) - 1 if end is None else min(end, len(points) - 1)
     best = (0.0, float("inf"), 0)
@@ -66,7 +77,11 @@ def project(points: Sequence[Point], cum: Sequence[float], p: Point, start: int 
         bx, by = _xy(points[i + 1], p[0])
         dx, dy = bx - ax, by - ay
         ll = dx * dx + dy * dy
-        t = 0.0 if ll == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / ll))
+        t = (
+            0.0
+            if ll == 0
+            else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / ll))
+        )
         qx, qy = ax + t * dx, ay + t * dy
         d = math.hypot(px - qx, py - qy)
         if d < best[1]:

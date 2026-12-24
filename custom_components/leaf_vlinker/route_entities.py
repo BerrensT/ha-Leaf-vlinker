@@ -35,7 +35,9 @@ class RouteEntity(Entity):
         )
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_ROUTE_UPDATE, self._update))
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_ROUTE_UPDATE, self._update)
+        )
 
     @callback
     def _update(self) -> None:
@@ -48,7 +50,17 @@ class RouteStatusSensor(RouteEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ROUTE_STATES
     _attr_icon = "mdi:map-marker-path"
-    _unrecorded_attributes = frozenset({"plan", "fahrt", "letzte_ziele", "fahrzeuge", "verbrauchsfaktoren", "fehler", "routenplaner"})
+    _unrecorded_attributes = frozenset(
+        {
+            "plan",
+            "fahrt",
+            "letzte_ziele",
+            "fahrzeuge",
+            "verbrauchsfaktoren",
+            "fehler",
+            "routenplaner",
+        }
+    )
 
     def __init__(self, manager: RouteManager) -> None:
         super().__init__(manager, "status")
@@ -71,7 +83,14 @@ def _live_or_plan(m: RouteManager, live_key: str, plan_key: str | None = None) -
 
 
 class RouteValueSensor(RouteEntity, SensorEntity):
-    def __init__(self, manager: RouteManager, key: str, icon: str, unit: str | None = None, device_class: SensorDeviceClass | None = None) -> None:
+    def __init__(
+        self,
+        manager: RouteManager,
+        key: str,
+        icon: str,
+        unit: str | None = None,
+        device_class: SensorDeviceClass | None = None,
+    ) -> None:
         super().__init__(manager, key)
         self._key = key
         self._attr_icon = icon
@@ -92,9 +111,17 @@ class RouteValueSensor(RouteEntity, SensorEntity):
             return _live_or_plan(m, "rest_km", "km")
         if self._key == "next_stop":
             if m.trip:
-                return m.live.get("an_ladesaeule") or m.live.get("naechster_stopp") or "kein Stopp mehr"
+                return (
+                    m.live.get("an_ladesaeule")
+                    or m.live.get("naechster_stopp")
+                    or "kein Stopp mehr"
+                )
             if m.plan:
-                return m.plan["stopps"][0]["name"] if m.plan["stopps"] else "kein Ladestopp"
+                return (
+                    m.plan["stopps"][0]["name"]
+                    if m.plan["stopps"]
+                    else "kein Ladestopp"
+                )
             return None
         if self._key == "next_stop_soc":
             if m.trip:
@@ -113,10 +140,18 @@ class RouteValueSensor(RouteEntity, SensorEntity):
             stp = None
             if m.plan and m.plan["stopps"]:
                 name = self.native_value
-                stp = next((s for s in m.plan["stopps"] if s["name"] == name), m.plan["stopps"][0])
+                stp = next(
+                    (s for s in m.plan["stopps"] if s["name"] == name),
+                    m.plan["stopps"][0],
+                )
             if stp:
-                return {"km": stp["km"], "leistung_kw": stp["leistung_kw"], "laden_bis": stp["soc_abfahrt"],
-                        "lade_min": stp["lade_min"], "apple_maps": stp["apple_maps"]}
+                return {
+                    "km": stp["km"],
+                    "leistung_kw": stp["leistung_kw"],
+                    "laden_bis": stp["soc_abfahrt"],
+                    "lade_min": stp["lade_min"],
+                    "apple_maps": stp["apple_maps"],
+                }
         return None
 
 
@@ -124,10 +159,24 @@ def route_sensors(manager: RouteManager) -> list[SensorEntity]:
     return [
         RouteStatusSensor(manager),
         RouteValueSensor(manager, "arrival_soc", "mdi:battery-arrow-down", PERCENTAGE),
-        RouteValueSensor(manager, "arrival_time", "mdi:flag-checkered", None, SensorDeviceClass.TIMESTAMP),
-        RouteValueSensor(manager, "remaining_km", "mdi:map-marker-distance", UnitOfLength.KILOMETERS, SensorDeviceClass.DISTANCE),
+        RouteValueSensor(
+            manager,
+            "arrival_time",
+            "mdi:flag-checkered",
+            None,
+            SensorDeviceClass.TIMESTAMP,
+        ),
+        RouteValueSensor(
+            manager,
+            "remaining_km",
+            "mdi:map-marker-distance",
+            UnitOfLength.KILOMETERS,
+            SensorDeviceClass.DISTANCE,
+        ),
         RouteValueSensor(manager, "next_stop", "mdi:ev-station"),
-        RouteValueSensor(manager, "next_stop_soc", "mdi:battery-charging-outline", PERCENTAGE),
+        RouteValueSensor(
+            manager, "next_stop_soc", "mdi:battery-charging-outline", PERCENTAGE
+        ),
         RouteValueSensor(manager, "stops", "mdi:counter"),
     ]
 
@@ -146,7 +195,9 @@ class RouteButton(RouteEntity, ButtonEntity):
             await m.async_stop_trip()
         elif self._key == "replan":
             if m.trip:
-                await m._replan("Neu planen gedrückt", [], True, m.soc(m.trip["vehicle"])[0])
+                await m._replan(
+                    "Neu planen gedrückt", [], True, m.soc(m.trip["vehicle"])[0]
+                )
             elif m.request:
                 await m.async_plan(m.request)
 
@@ -157,6 +208,3 @@ def route_buttons(manager: RouteManager) -> list[ButtonEntity]:
         RouteButton(manager, "stop", "mdi:stop"),
         RouteButton(manager, "replan", "mdi:refresh"),
     ]
-
-
-

@@ -7,6 +7,10 @@ KIND_ROUTE = "routenplaner"
 ROUTE_UNIQUE_ID = "routenplaner"
 SIGNAL_ROUTE_UPDATE = "leaf_vlinker_route_update"
 STORE_KEY = "leaf_vlinker_routenplaner"
+CHARGER_DB_STORE_KEY = "leaf_vlinker_ladesaeulen"
+DB_FIRST_DELAY_S = 90
+DB_RETRY_PAUSES_S = (60, 180, 600, 1800, 3600)
+DB_COUNTRY_PAUSE_S = 15
 
 CONF_LEAF_SOC = "leaf_soc_entity"
 CONF_LEAF_SOC_FALLBACK = "leaf_soc_fallback_entity"
@@ -52,7 +56,15 @@ ST_DRIVING = "unterwegs"
 ST_CHARGING = "laedt"
 ST_ARRIVED = "angekommen"
 ST_ERROR = "fehler"
-ROUTE_STATES = [ST_IDLE, ST_PLANNING, ST_PLANNED, ST_DRIVING, ST_CHARGING, ST_ARRIVED, ST_ERROR]
+ROUTE_STATES = [
+    ST_IDLE,
+    ST_PLANNING,
+    ST_PLANNED,
+    ST_DRIVING,
+    ST_CHARGING,
+    ST_ARRIVED,
+    ST_ERROR,
+]
 
 # trip monitoring
 TICK_S = 30

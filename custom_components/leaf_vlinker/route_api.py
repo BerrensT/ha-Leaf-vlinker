@@ -54,24 +54,41 @@ class RouteApiError(Exception):
 
 
 class RouteApi:
-    def __init__(self, session: aiohttp.ClientSession, ocm_key: str | None = None) -> None:
+    def __init__(
+        self, session: aiohttp.ClientSession, ocm_key: str | None = None, db: Any = None
+    ) -> None:
         self._s = session
+        self._db = db  # route_chargerdb.ChargerDB (local copy of all fast chargers)
         self._ocm_key = (ocm_key or "").strip() or None
         self._nominatim_lock = asyncio.Lock()
 
-    async def _get(self, url: str, params: dict[str, Any] | None = None, timeout: float = 30) -> Any:
+    async def _get(
+        self, url: str, params: dict[str, Any] | None = None, timeout: float = 30
+    ) -> Any:
         async with self._s.get(
-            url, params=params, headers={"User-Agent": USER_AGENT}, timeout=aiohttp.ClientTimeout(total=timeout)
+            url,
+            params=params,
+            headers={"User-Agent": USER_AGENT},
+            timeout=aiohttp.ClientTimeout(total=timeout),
         ) as r:
             if r.status != 200:
-                raise RouteApiError(f"{url.split('/')[2]} antwortet mit HTTP {r.status}")
+                raise RouteApiError(
+                    f"{url.split('/')[2]} antwortet mit HTTP {r.status}"
+                )
             return await r.json(content_type=None)
 
     # ---------- addresses ----------
     async def geocode(self, text: str) -> tuple[Point, str]:
         async with self._nominatim_lock:  # Nominatim: max. 1 request per second
             data = await self._get(
-                NOMINATIM, {"q": text, "format": "jsonv2", "limit": 1, "accept-language": "de", "addressdetails": 0}
+                NOMINATIM,
+                {
+                    "q": text,
+                    "format": "jsonv2",
+                    "limit": 1,
+                    "accept-language": "de",
+                    "addressdetails": 0,
+                },
             )
             await asyncio.sleep(1.0)
         if not data:
@@ -82,21 +99,34 @@ class RouteApi:
         return (float(hit["lat"]), float(hit["lon"])), short
 
     # ---------- routing ----------
-    async def route(self, points: list[Point], exclude: list[str] | None = None) -> dict[str, Any]:
+    async def route(
+        self, points: list[Point], exclude: list[str] | None = None
+    ) -> dict[str, Any]:
         coords = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
-        params = {"overview": "full", "geometries": "geojson", "annotations": "distance,duration", "steps": "false"}
+        params = {
+            "overview": "full",
+            "geometries": "geojson",
+            "annotations": "distance,duration",
+            "steps": "false",
+        }
         if exclude:
             params["exclude"] = ",".join(exclude)
         last: Exception | None = None
         for base in OSRM_SERVERS:
-            for attempt_params in (params, {k: v for k, v in params.items() if k != "exclude"}) if exclude else (params,):
+            for attempt_params in (
+                (params, {k: v for k, v in params.items() if k != "exclude"})
+                if exclude
+                else (params,)
+            ):
                 try:
                     data = await self._get(base + coords, attempt_params, timeout=45)
                 except (aiohttp.ClientError, TimeoutError, RouteApiError) as err:
                     last = err
                     break
                 if data.get("code") != "Ok" or not data.get("routes"):
-                    last = RouteApiError(f"Keine Route gefunden ({data.get('code')}: {data.get('message', '')})")
+                    last = RouteApiError(
+                        f"Keine Route gefunden ({data.get('code')}: {data.get('message', '')})"
+                    )
                     continue
                 rt = data["routes"][0]
                 pts = [(c[1], c[0]) for c in rt["geometry"]["coordinates"]]
@@ -108,7 +138,10 @@ class RouteApi:
                     dur += ann.get("duration", [])
                 if len(dist) != len(pts) - 1:
                     # no annotation: spread the duration evenly by distance
-                    dist = [haversine(pts[i], pts[i + 1]) * 1000 for i in range(len(pts) - 1)]
+                    dist = [
+                        haversine(pts[i], pts[i + 1]) * 1000
+                        for i in range(len(pts) - 1)
+                    ]
                     total_d = sum(dist) or 1.0
                     dur = [d / total_d * rt["duration"] for d in dist]
                 return {
@@ -130,16 +163,28 @@ class RouteApi:
                 chunk = points[k : k + 100]
                 data = await self._get(
                     OPEN_METEO_ELEVATION,
-                    {"latitude": ",".join(f"{p[0]:.5f}" for p in chunk), "longitude": ",".join(f"{p[1]:.5f}" for p in chunk)},
+                    {
+                        "latitude": ",".join(f"{p[0]:.5f}" for p in chunk),
+                        "longitude": ",".join(f"{p[1]:.5f}" for p in chunk),
+                    },
                 )
                 out += [float(e) for e in data["elevation"]]
-        except (aiohttp.ClientError, TimeoutError, RouteApiError, KeyError, ValueError, TypeError) as err:
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            RouteApiError,
+            KeyError,
+            ValueError,
+            TypeError,
+        ) as err:
             _LOGGER.warning("Höhendaten nicht verfügbar: %s", err)
             return None
         return out
 
     # ---------- weather ----------
-    async def weather(self, points: list[Point], days: int) -> list[dict[str, Any]] | None:
+    async def weather(
+        self, points: list[Point], days: int
+    ) -> list[dict[str, Any]] | None:
         """Hourly forecast per point: {'time': [epoch], 'temp': [], 'wind': [], 'wind_dir': [], 'rain': []}."""
         try:
             data = await self._get(
@@ -177,14 +222,27 @@ class RouteApi:
         return out
 
     # ---------- chargers ----------
-    async def chargers(self, line: list[Point], radius_km: float, connector: str) -> tuple[list[dict[str, Any]], list[str]]:
+    async def chargers(
+        self, line: list[Point], radius_km: float, connector: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """All fast chargers with the right plug near the line. Returns (chargers, warnings)."""
         warnings: list[str] = []
         osm: list[dict[str, Any]] = []
-        try:
-            osm = await self.chargers_osm(line, radius_km, connector)
-        except RouteApiError as err:
-            warnings.append(str(err))
+        db = self._db
+        if db is not None and db.count:
+            osm = db.near_line(line, radius_km, connector)
+        if db is None or not db.count or not db.covers(line):
+            try:
+                live = await self.chargers_osm(line, radius_km, connector)
+                osm = merge_chargers(live, osm)
+            except RouteApiError as err:
+                if not osm:
+                    warnings.append(str(err))
+                else:
+                    _LOGGER.info(
+                        "Live-Abfrage OpenStreetMap: %s (lokale Liste wird genutzt)",
+                        err,
+                    )
         # OCPDB (Bundesnetzagentur register, live status where operators publish it) fills gaps
         extra: list[dict[str, Any]] = []
         try:
@@ -201,12 +259,20 @@ class RouteApi:
             raise RouteApiError("Ladesäulen nicht abrufbar: " + "; ".join(warnings))
         if not osm and extra:
             warnings = [w for w in warnings if "OpenStreetMap" not in w]
-            warnings.append("OpenStreetMap war nicht erreichbar – Ladesäulen nur aus dem Ladesäulenregister (lückenhaft).")
+            warnings.append(
+                "OpenStreetMap war nicht erreichbar – Ladesäulen nur aus dem Ladesäulenregister (lückenhaft)."
+            )
         return merge_chargers(merge_chargers(osm, extra), ocm), warnings
 
-    async def chargers_osm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+    async def chargers_osm(
+        self, line: list[Point], radius_km: float, connector: str
+    ) -> list[dict[str, Any]]:
         tag = OSM_SOCKET[connector]
-        key = (connector, round(radius_km, 1), tuple((round(p[0], 3), round(p[1], 3)) for p in line))
+        key = (
+            connector,
+            round(radius_km, 1),
+            tuple((round(p[0], 3), round(p[1], 3)) for p in line),
+        )
         hit = _CHARGER_CACHE.get(key)
         if hit and time.monotonic() - hit[0] < CHARGER_CACHE_S:
             return [dict(c) for c in hit[1]]
@@ -220,7 +286,9 @@ class RouteApi:
             if len(chunk) < 2:
                 continue
             poly = ",".join(f"{p[0]:.5f},{p[1]:.5f}" for p in chunk)
-            parts.append(f'nwr["amenity"="charging_station"]["{tag}"](around:{int(radius_km * 1000)},{poly});')
+            parts.append(
+                f'nwr["amenity"="charging_station"]["{tag}"](around:{int(radius_km * 1000)},{poly});'
+            )
         q = "[out:json][timeout:120];(" + "".join(parts) + ");out center tags;"
         data = None
         last = ""
@@ -228,13 +296,20 @@ class RouteApi:
             for server in OVERPASS_SERVERS:
                 try:
                     async with self._s.post(
-                        server, data={"data": q}, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                        server,
+                        data={"data": q},
+                        headers={
+                            "User-Agent": USER_AGENT,
+                            "Accept": "application/json",
+                        },
                         timeout=aiohttp.ClientTimeout(total=130),
                     ) as r:
                         if r.status != 200:
                             body = (await r.text())[:200].replace("\n", " ")
                             last = f"{server.split('/')[2]} HTTP {r.status}"
-                            _LOGGER.warning("Overpass %s antwortet %s: %s", server, r.status, body)
+                            _LOGGER.warning(
+                                "Overpass %s antwortet %s: %s", server, r.status, body
+                            )
                             continue
                         data = await r.json(content_type=None)
                         break
@@ -257,11 +332,44 @@ class RouteApi:
             _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
         return result
 
-    async def chargers_ocpdb(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+    async def overpass_country(self, country: str) -> list[dict[str, Any]]:
+        """All DC chargers of one country (one attempt per server, raises if none answers)."""
+        from .route_chargerdb import overpass_country_query  # noqa: PLC0415 (circular import)
+
+        q = overpass_country_query(country)
+        last = ""
+        for server in OVERPASS_SERVERS:
+            try:
+                async with self._s.post(
+                    server,
+                    data={"data": q},
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=330),
+                ) as r:
+                    if r.status != 200:
+                        last = f"{server.split('/')[2]} HTTP {r.status}"
+                        continue
+                    data = await r.json(content_type=None)
+                    if data.get("remark") and not data.get("elements"):
+                        last = f"{server.split('/')[2]}: {data['remark'][:120]}"
+                        continue
+                    return data.get("elements", [])
+            except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                last = f"{server.split('/')[2]}: {err!r}"
+        raise RouteApiError(f"Ladesäulenliste {country} nicht abrufbar ({last})")
+
+    async def chargers_ocpdb(
+        self, line: list[Point], radius_km: float, connector: str
+    ) -> list[dict[str, Any]]:
         """Radius queries every few km along the route (the API has no corridor filter)."""
         centers = resample_line(line, OCPDB_STEP_KM)
         radius = int(max(OCPDB_RADIUS_M, radius_km * 1000 + 1000))
-        key = ("ocpdb", connector, radius, tuple((round(p[0], 3), round(p[1], 3)) for p in centers))
+        key = (
+            "ocpdb",
+            connector,
+            radius,
+            tuple((round(p[0], 3), round(p[1], 3)) for p in centers),
+        )
         hit = _CHARGER_CACHE.get(key)
         if hit and time.monotonic() - hit[0] < CHARGER_CACHE_S:
             return [dict(c) for c in hit[1]]
@@ -274,10 +382,22 @@ class RouteApi:
                 for attempt in range(2):
                     try:
                         data = await self._get(
-                            OCPDB, {"lat": f"{p[0]:.5f}", "lon": f"{p[1]:.5f}", "radius": radius, "limit": 1000}, timeout=40
+                            OCPDB,
+                            {
+                                "lat": f"{p[0]:.5f}",
+                                "lon": f"{p[1]:.5f}",
+                                "radius": radius,
+                                "limit": 1000,
+                            },
+                            timeout=40,
                         )
                         return data.get("items", []) if isinstance(data, dict) else []
-                    except (aiohttp.ClientError, TimeoutError, RouteApiError, ValueError) as err:
+                    except (
+                        aiohttp.ClientError,
+                        TimeoutError,
+                        RouteApiError,
+                        ValueError,
+                    ) as err:
                         if attempt:
                             _LOGGER.debug("OCPDB-Abfrage fehlgeschlagen: %s", err)
                         await asyncio.sleep(1.5)
@@ -286,7 +406,9 @@ class RouteApi:
 
         results = await asyncio.gather(*(one(p) for p in centers))
         if failures > len(centers) * 0.3:
-            raise RouteApiError(f"Ladesäulen-Datenbank OCPDB antwortet nicht zuverlässig ({failures}/{len(centers)} Fehler)")
+            raise RouteApiError(
+                f"Ladesäulen-Datenbank OCPDB antwortet nicht zuverlässig ({failures}/{len(centers)} Fehler)"
+            )
         found: dict[str, dict[str, Any]] = {}
         for items in results:
             for loc in items:
@@ -299,10 +421,16 @@ class RouteApi:
             _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
         return out
 
-    async def ocpdb_live(self, lat: float, lon: float, connector: str) -> dict[str, Any] | None:
+    async def ocpdb_live(
+        self, lat: float, lon: float, connector: str
+    ) -> dict[str, Any] | None:
         """Live state of the plugs at one site (matched by position, so it works for every source)."""
         try:
-            data = await self._get(OCPDB, {"lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "radius": 250, "limit": 50}, timeout=20)
+            data = await self._get(
+                OCPDB,
+                {"lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "radius": 250, "limit": 50},
+                timeout=20,
+            )
         except (aiohttp.ClientError, TimeoutError, RouteApiError, ValueError):
             return None
         total = {"gesamt": 0, "frei": 0, "belegt": 0, "defekt": 0, "live": False}
@@ -315,7 +443,9 @@ class RouteApi:
             total["live"] = True
         return total if total["live"] else None
 
-    async def chargers_ocm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
+    async def chargers_ocm(
+        self, line: list[Point], radius_km: float, connector: str
+    ) -> list[dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
         for k in range(0, max(1, len(line) - 1), 150):
             chunk = line[k : k + 151]
@@ -328,7 +458,9 @@ class RouteApi:
                         "polyline": encode_polyline(chunk),
                         "distance": radius_km,
                         "distanceunit": "KM",
-                        "connectiontypeid": ",".join(str(c) for c in OCM_CONNECTION[connector]),
+                        "connectiontypeid": ",".join(
+                            str(c) for c in OCM_CONNECTION[connector]
+                        ),
                         "maxresults": 1000,
                         "compact": "false",
                         "verbose": "false",
@@ -337,7 +469,9 @@ class RouteApi:
                     timeout=60,
                 )
             except (aiohttp.ClientError, TimeoutError) as err:
-                raise RouteApiError(f"Open Charge Map nicht erreichbar ({err})") from err
+                raise RouteApiError(
+                    f"Open Charge Map nicht erreichbar ({err})"
+                ) from err
             for poi in data or []:
                 c = parse_ocm(poi, connector)
                 if c:
@@ -351,7 +485,13 @@ class RouteApi:
         try:
             data = await self._get(
                 OCM,
-                {"output": "json", "key": self._ocm_key, "chargepointid": ",".join(map(str, ocm_ids)), "compact": "false", "verbose": "false"},
+                {
+                    "output": "json",
+                    "key": self._ocm_key,
+                    "chargepointid": ",".join(map(str, ocm_ids)),
+                    "compact": "false",
+                    "verbose": "false",
+                },
             )
         except (aiohttp.ClientError, TimeoutError, RouteApiError):
             return {}
@@ -386,13 +526,21 @@ def parse_osm(el: dict[str, Any], connector: str) -> dict[str, Any] | None:
     sockets = t.get(tag, "")
     if sockets.lower() in ("no", "0", ""):
         return None
-    if t.get("access") in ("private", "no") or "disused:amenity" in t or t.get("operational_status") in ("closed", "out_of_order"):
+    if (
+        t.get("access") in ("private", "no")
+        or "disused:amenity" in t
+        or t.get("operational_status") in ("closed", "out_of_order")
+    ):
         return None
     lat = el.get("lat") or (el.get("center") or {}).get("lat")
     lon = el.get("lon") or (el.get("center") or {}).get("lon")
     if lat is None or lon is None:
         return None
-    power = parse_power(t.get(f"{tag}:output")) or parse_power(t.get("charging_station:output")) or parse_power(t.get("maxpower"))
+    power = (
+        parse_power(t.get(f"{tag}:output"))
+        or parse_power(t.get("charging_station:output"))
+        or parse_power(t.get("maxpower"))
+    )
     try:
         count = int(sockets)
     except ValueError:
@@ -423,7 +571,9 @@ def parse_osm(el: dict[str, Any], connector: str) -> dict[str, Any] | None:
 def parse_ocm(poi: dict[str, Any], connector: str) -> dict[str, Any] | None:
     addr = poi.get("AddressInfo") or {}
     wanted = OCM_CONNECTION[connector]
-    conns = [c for c in poi.get("Connections") or [] if c.get("ConnectionTypeID") in wanted]
+    conns = [
+        c for c in poi.get("Connections") or [] if c.get("ConnectionTypeID") in wanted
+    ]
     if not conns or addr.get("Latitude") is None:
         return None
     status = (poi.get("StatusType") or {}).get("IsOperational")
@@ -475,7 +625,9 @@ def resample_line(line: list[Point], step_km: float) -> list[Point]:
     return out
 
 
-def _ocpdb_matching(loc: dict[str, Any], connector: str) -> list[tuple[dict[str, Any], float | None]]:
+def _ocpdb_matching(
+    loc: dict[str, Any], connector: str
+) -> list[tuple[dict[str, Any], float | None]]:
     std = OCPDB_STANDARD[connector]
     out = []
     for e in loc.get("evses") or []:
@@ -544,11 +696,20 @@ def parse_ocpdb(loc: dict[str, Any], connector: str) -> dict[str, Any] | None:
     }
 
 
-def merge_chargers(osm: list[dict[str, Any]], ocm: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def merge_chargers(
+    osm: list[dict[str, Any]], ocm: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """Same site in both sources (≤ 80 m): keep one, fill gaps from the other."""
     out = list(osm)
     for c in ocm:  # second source: OCPDB or Open Charge Map
-        twin = next((o for o in out if haversine((o["lat"], o["lon"]), (c["lat"], c["lon"])) < 0.08), None)
+        twin = next(
+            (
+                o
+                for o in out
+                if haversine((o["lat"], o["lon"]), (c["lat"], c["lon"])) < 0.08
+            ),
+            None,
+        )
         if twin is None:
             out.append(c)
             continue
