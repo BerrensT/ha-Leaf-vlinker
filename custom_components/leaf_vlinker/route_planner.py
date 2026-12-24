@@ -12,7 +12,7 @@ from typing import Any
 
 from .route_api import RouteApi, RouteApiError
 from .route_geo import Point, bearing, headwind, interpolate, project, simplify_to
-from .route_model import VehicleProfile, charge_session, drive_heating, segment_energy
+from .route_model import VehicleProfile, charge_session, drive_heating, lerp_table, segment_energy
 from .route_optimizer import Node, Params, Profile, optimize, soc_needed_direct
 
 MOTORWAY_KMH = (
@@ -598,12 +598,14 @@ def simulate(
             }
         )
         stop_socs.append((round(arrive, 1), round(depart, 1)))
-        if ch.limited_by_temp and ch.temp_end >= 35:
+        lim = req.vehicle.temp_limit
+        hot = lerp_table(lim, ch.temp_end) < lerp_table(lim, 25.0) - 1
+        if ch.limited_by_temp and ch.temp_end >= 35 and hot:
             hint = " (Rapidgate)" if req.vehicle.rapidgate else ""
             warnings.append(
                 f"Stopp {n + 1}: Akku warm ({batt:.0f} → {ch.temp_end:.0f} °C), Laden gedrosselt{hint}."
             )
-        elif ch.limited_by_temp and batt < 15 and ch.minutes >= 10:
+        elif ch.limited_by_temp and batt < 18 and ch.minutes >= 10:
             warnings.append(
                 f"Stopp {n + 1}: Akku kalt ({batt:.0f} °C), Laden anfangs langsamer."
             )
