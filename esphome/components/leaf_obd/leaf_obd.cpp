@@ -76,6 +76,7 @@ static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 120000;
 static constexpr uint32_t TEST_JOIN_MS = 300000;  // hotspot test: an iPhone shows its hotspot only now and then
 static constexpr uint32_t TEST_SETTLE_MS = 1500;  // between switching Wi-Fi off and on
 static constexpr uint8_t TEST_TRIES = 3;
+static constexpr uint32_t LOST_TX_MS = 30;         // waiting that long without CAN errors = interrupt lost
 static constexpr uint32_t STUCK_TX_MS = 100;       // a frame nobody acknowledges for this long = fault
 static constexpr uint32_t MIN_SLEEP_MS = 60000;    // quiet bus: wait at least this long before trying again
 static constexpr uint8_t QUIET_CYCLES = 3;         // cycles without any answer before sending stops
@@ -543,6 +544,16 @@ void LeafObd::check_bus_(uint32_t now) {
   const bool rising = tec > this->last_tec_ && tec >= TEC_LIMIT;
   this->last_tec_ = tec;
   const bool hung = this->stuck_since_ != 0 && now - this->stuck_since_ >= STUCK_TX_MS;
+  if (!bus_off && tec < TEC_LIMIT && this->stuck_since_ != 0 && now - this->stuck_since_ >= LOST_TX_MS) {
+    // Without an acknowledge the counter reaches 128 within a few ms. It did not, so the frame went out and
+    // only the driver missed it: known ESP32 fault, the transmit interrupt gets lost now and then. The driver
+    // repairs that with the next interrupt, which never comes when nobody else talks on this bus.
+    this->abort_tx_();
+    this->stuck_since_ = 0;
+    this->lost_tx_++;
+    ESP_LOGD(TAG, "Lost transmit interrupt cleared (%u so far)", (unsigned) this->lost_tx_);
+    return;
+  }
   if (!bus_off && !hung && !rising)
     return;
   const Fault fault = bus_off ? FAULT_BUS_OFF : (hung ? FAULT_NO_ACK : FAULT_ERRORS);

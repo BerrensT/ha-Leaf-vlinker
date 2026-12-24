@@ -349,6 +349,7 @@ class LeafObd : public Component {
   uint8_t fail_boots_{0};
   uint8_t last_tec_{0};
   uint32_t stuck_since_{0};
+  uint16_t lost_tx_{0};  // transmit interrupts lost by the ESP32, cleared without a pause
   uint32_t last_bus_check_{0};
   ESPPreferenceObject pref_;
   bool proven_{false};  // answers were received with this wiring at some time (kept in flash)
