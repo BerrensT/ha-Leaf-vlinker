@@ -3,8 +3,8 @@
 - Routing: OSRM on the FOSSGIS server (routing.openstreetmap.de), fallback OSRM demo
 - Addresses: Nominatim (OpenStreetMap)
 - Elevation + weather forecast: Open-Meteo
-- Chargers: Open ChargePoint DataBase (OCPDB: Bundesnetzagentur register + live status of many
-  operators), OpenStreetMap via Overpass as fallback, Open Charge Map when an API key is set
+- Chargers: OpenStreetMap via Overpass, completed by the Open ChargePoint DataBase (OCPDB:
+  Bundesnetzagentur register, live status where operators publish it), Open Charge Map with key
 """
 
 from __future__ import annotations
@@ -182,23 +182,27 @@ class RouteApi:
         warnings: list[str] = []
         osm: list[dict[str, Any]] = []
         try:
-            osm = await self.chargers_ocpdb(line, radius_km, connector)
+            osm = await self.chargers_osm(line, radius_km, connector)
         except RouteApiError as err:
-            _LOGGER.warning("OCPDB: %s", err)
-        if not osm:
-            try:
-                osm = await self.chargers_osm(line, radius_km, connector)
-            except RouteApiError as err:
-                warnings.append(str(err))
+            warnings.append(str(err))
+        # OCPDB (Bundesnetzagentur register, live status where operators publish it) fills gaps
+        extra: list[dict[str, Any]] = []
+        try:
+            extra = await self.chargers_ocpdb(line, radius_km, connector)
+        except RouteApiError as err:
+            _LOGGER.info("OCPDB: %s", err)
         ocm: list[dict[str, Any]] = []
         if self._ocm_key:
             try:
                 ocm = await self.chargers_ocm(line, radius_km, connector)
             except RouteApiError as err:
                 warnings.append(str(err))
-        if not osm and not ocm and warnings:
+        if not osm and not extra and not ocm and warnings:
             raise RouteApiError("Ladesäulen nicht abrufbar: " + "; ".join(warnings))
-        return merge_chargers(osm, ocm), warnings
+        if not osm and extra:
+            warnings = [w for w in warnings if "OpenStreetMap" not in w]
+            warnings.append("OpenStreetMap war nicht erreichbar – Ladesäulen nur aus dem Ladesäulenregister (lückenhaft).")
+        return merge_chargers(merge_chargers(osm, extra), ocm), warnings
 
     async def chargers_osm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
         tag = OSM_SOCKET[connector]
@@ -295,15 +299,21 @@ class RouteApi:
             _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
         return out
 
-    async def ocpdb_live(self, charger_id: str, connector: str) -> dict[str, Any] | None:
-        """Live state of one OCPDB location: free/busy/out of order of the matching plugs."""
-        if not charger_id.startswith("ocpdb:"):
-            return None
+    async def ocpdb_live(self, lat: float, lon: float, connector: str) -> dict[str, Any] | None:
+        """Live state of the plugs at one site (matched by position, so it works for every source)."""
         try:
-            loc = await self._get(f"{OCPDB}/{charger_id.split(':', 1)[1]}", timeout=20)
+            data = await self._get(OCPDB, {"lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "radius": 250, "limit": 50}, timeout=20)
         except (aiohttp.ClientError, TimeoutError, RouteApiError, ValueError):
             return None
-        return ocpdb_status(loc, connector) if isinstance(loc, dict) else None
+        total = {"gesamt": 0, "frei": 0, "belegt": 0, "defekt": 0, "live": False}
+        for loc in (data or {}).get("items", []) if isinstance(data, dict) else []:
+            st = ocpdb_status(loc, connector)
+            if not st["live"]:
+                continue
+            for k in ("gesamt", "frei", "belegt", "defekt"):
+                total[k] += st[k]
+            total["live"] = True
+        return total if total["live"] else None
 
     async def chargers_ocm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
@@ -537,13 +547,17 @@ def parse_ocpdb(loc: dict[str, Any], connector: str) -> dict[str, Any] | None:
 def merge_chargers(osm: list[dict[str, Any]], ocm: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Same site in both sources (≤ 80 m): keep one, fill gaps from the other."""
     out = list(osm)
-    for c in ocm:
+    for c in ocm:  # second source: OCPDB or Open Charge Map
         twin = next((o for o in out if haversine((o["lat"], o["lon"]), (c["lat"], c["lon"])) < 0.08), None)
         if twin is None:
             out.append(c)
             continue
-        twin["ocm_id"] = c["ocm_id"]
-        twin["operational"] = c["operational"]
+        if c.get("ocm_id"):
+            twin["ocm_id"] = c["ocm_id"]
+        if c.get("operational") is not None:
+            twin["operational"] = c["operational"]
+        if c.get("live"):
+            twin["live"] = c["live"]
         if not twin["power_known"] and c["power_known"]:
             twin["power_kw"], twin["power_known"] = c["power_kw"], True
         twin["count"] = max(twin["count"], c["count"])

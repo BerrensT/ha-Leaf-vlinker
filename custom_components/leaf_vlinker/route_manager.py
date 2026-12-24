@@ -588,7 +588,7 @@ class RouteManager:
             if km_to <= 60:
                 trip["last_live_check"] = now
                 conn = "chademo" if plan.get("stecker") == "CHAdeMO" else "ccs"
-                live = await self.api.ocpdb_live(stops[nxt]["id"], conn)
+                live = await self.api.ocpdb_live(stops[nxt]["lat"], stops[nxt]["lon"], conn)
                 if live is not None and live.get("live"):
                     stops[nxt]["live"] = live
                     if live["gesamt"] and live["defekt"] >= live["gesamt"]:
