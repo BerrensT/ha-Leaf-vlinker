@@ -297,6 +297,10 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._locked = False
                 self._set_status(STATUS_SLEEPING)
             return
+        if self._logger_only():
+            self._cancel_timer()
+            self._set_status(STATUS_ACTIVE if self._esp_timer is not None else STATUS_SLEEPING)
+            return
         if self.gate_open():
             if self._start_timer is None:
                 delay = int(self._opt(CONF_START_DELAY, DEFAULT_START_DELAY))
@@ -313,6 +317,12 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cancel_timer()
             if self.status != STATUS_ERROR:
                 self._set_status(STATUS_SLEEPING)
+
+    def _logger_only(self) -> bool:
+        """The ESP logger delivers and the vLinker is not plugged in: nothing to connect to, no error."""
+        return self.source == "esp" and (
+            bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True) is None
+        )
 
     @callback
     def _delayed_start(self, _now: datetime) -> None:
@@ -395,6 +405,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await elm.connect()
             self.gatt_info = elm.gatt_info
             self.connected = True
+            self.source = "ble"
             self._set_status(STATUS_ACTIVE)
             interval = int(self._opt(CONF_INTERVAL, DEFAULT_INTERVAL))
 
@@ -690,6 +701,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             vin = {"vin": values["vin"]} if "vin" in values else {}
             self._finish_scan(units, vin, now)
         self._arm_esp_timeout()
+        self._evaluate()
 
     async def _refresh_weather(self, _now: Any = None) -> None:
         """Today's forecast temperature (mean of high and low) for the range of today."""
@@ -816,6 +828,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._session_end(self._esp_last[0])
             self._esp_last = None
             self.async_update_listeners()
+        self._evaluate()
 
     # ------------------------------------------------------------- full scan
     async def _raw(self, elm: ElmBle, tx: str, rx: str, request: str) -> bytes | None:

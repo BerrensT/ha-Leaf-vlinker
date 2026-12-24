@@ -2,9 +2,12 @@
 
 from datetime import datetime, timedelta
 import json
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.leaf_vlinker import insights, leaf, tracker
 
@@ -250,6 +253,36 @@ async def test_esp_records_are_confirmed(hass: HomeAssistant, fake_elm) -> None:
     fire(json.dumps({"s": 5, "t": t0, "c": 4, "k": "zyklus", "r": {}}), action="homeassistant_restart")
     await hass.async_block_till_done()
     assert calls == [65537, 65537, 0, 3]
+
+
+async def test_logger_without_vlinker_shows_no_error(hass: HomeAssistant, fake_elm) -> None:  # noqa: F811
+    """The vLinker is unplugged, the logger delivers: no connection attempts, no error."""
+    hass.states.async_set(V, "12.4")
+    await _setup(hass)
+    with patch(
+        "custom_components.leaf_vlinker.coordinator.bluetooth.async_ble_device_from_address", return_value=None
+    ) as lookup:
+        hass.states.async_set(V, "14.4")  # car on, no record yet: one attempt fails
+        for _ in range(5):
+            await hass.async_block_till_done()
+        assert _st(hass, "sensor.leaf_akku_status") == "fehler"
+        rec = {"s": 9, "t": int(datetime.now().timestamp()), "c": 1, "k": "zyklus", "r": {}}
+        hass.bus.async_fire("esphome.leaf_obd_record", {"payload": json.dumps(rec)})
+        await hass.async_block_till_done()
+        assert _st(hass, "sensor.leaf_akku_status") == "aktiv"
+        for volt in ("14.3", "13.1", "14.5"):  # the retry timer is gone
+            hass.states.async_set(V, volt)
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=130))
+            await hass.async_block_till_done()
+        assert _st(hass, "sensor.leaf_akku_status") == "aktiv"
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=310))  # no more records
+        await hass.async_block_till_done()
+        assert _st(hass, "sensor.leaf_akku_status") == "schlaeft"
+        assert lookup.called and fake_elm.instances == []
+    hass.states.async_set(V, "14.4")  # the vLinker is back: it is read again
+    for _ in range(5):
+        await hass.async_block_till_done()
+    assert len(fake_elm.instances) == 1
 
 
 def test_placeholders_are_not_shown_as_values():
