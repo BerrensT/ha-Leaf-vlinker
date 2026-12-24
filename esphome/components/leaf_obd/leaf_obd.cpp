@@ -1508,9 +1508,22 @@ void LeafObd::sd_task_(void *arg) {
     mount.max_files = 4;                   // raw log, record writer, record reader, spare
     mount.allocation_unit_size = 16 * 1024;
     sdmmc_card_t *card = nullptr;
-    err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
+    // some cards need a moment after power-up or a slower clock: 3 tries before giving up
+    for (const int khz : {20000, 10000, 4000}) {
+      host.max_freq_khz = khz;
+      err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mount, &card);
+      self->sd_error_ = err;
+      if (err == ESP_OK || err == ESP_FAIL)  // ESP_FAIL: the card answers, but it has no FAT file system
+        break;
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
   }
-  if (err != ESP_OK || !self->sdq_task_init_() || !self->sd_open_next_()) {
+  bool usable = err == ESP_OK;
+  if (usable && (!self->sdq_task_init_() || !self->sd_open_next_())) {
+    self->sd_error_ = ESP_ERR_INVALID_STATE;  // mounted, but files cannot be written (write protection, full)
+    usable = false;
+  }
+  if (!usable) {
     ESP_LOGW(TAG, "SD: no usable TF card (%s) - records stay in the flash ring, no raw CAN log",
              esp_err_to_name(err));
     self->sdq_ready_ = false;
@@ -1549,6 +1562,7 @@ void LeafObd::sd_task_(void *arg) {
     }
     if (!ok) {
       ESP_LOGE(TAG, "SD: write failed - records go to the flash ring, raw CAN log off");
+      self->sd_error_ = ESP_ERR_INVALID_STATE;
       self->sdq_ready_ = false;
       self->sd_state_ = 2;
       vTaskDelay(pdMS_TO_TICKS(50));  // a record pushed just before the flag changed is caught too

@@ -104,6 +104,8 @@ class LeafObd : public Component {
   uint32_t load_captures() const { return this->captures_; }
   /// 0 = no card configured, 1 = writing, 2 = card missing or failed
   uint8_t sd_state() const { return this->sd_state_.load(); }
+  /// why the card is not used (ESP_OK while it works): for the status text in HA
+  esp_err_t sd_error() const { return this->sd_error_.load(); }
   uint32_t sd_frames() const { return this->sd_frames_; }
   uint32_t sd_dropped() const { return this->sd_dropped_; }
 
@@ -356,6 +358,7 @@ class LeafObd : public Component {
 
   // SD statistics (also used without a card: always 0)
   std::atomic<uint8_t> sd_state_{0};
+  std::atomic<esp_err_t> sd_error_{ESP_OK};
   uint32_t sd_frames_{0};
   uint32_t sd_dropped_{0};
 };

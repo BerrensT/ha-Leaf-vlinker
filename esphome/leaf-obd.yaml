@@ -26,7 +26,7 @@ external_components:
       ref: main
       path: esphome/components
     components: [leaf_obd]
-    refresh: 10min
+    refresh: 1min
 
 logger:
   level: INFO
@@ -122,6 +122,13 @@ binary_sensor:
 
 text_sensor:
   - platform: template
+    name: Uhr
+    icon: mdi:clock-check-outline
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      return std::string(id(rtc).is_failed() ? "nicht gefunden" : "ok");
+  - platform: template
     name: SD-Karte
     icon: mdi:micro-sd
     entity_category: diagnostic
@@ -129,7 +136,13 @@ text_sensor:
     lambda: |-
       switch (id(leaf).sd_state()) {
         case 1: return std::string("schreibt");
-        case 2: return std::string("fehlt oder Fehler");
+        case 2:
+          switch (id(leaf).sd_error()) {
+            case ESP_ERR_TIMEOUT: return std::string("keine Karte erkannt");
+            case ESP_FAIL: return std::string("nicht lesbar, bitte als FAT32 formatieren");
+            case ESP_ERR_INVALID_STATE: return std::string("Schreibfehler");
+            default: return std::string("Fehler: ") + esp_err_to_name(id(leaf).sd_error());
+          }
         default: return std::string("aus");
       }
   - platform: template
