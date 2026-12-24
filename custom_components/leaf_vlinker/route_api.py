@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,8 +29,11 @@ OSRM_SERVERS = (
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
 OVERPASS_SERVERS = (
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
+CHARGER_CACHE_S = 6 * 3600
+_CHARGER_CACHE: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ELEVATION = "https://api.open-meteo.com/v1/elevation"
 OCM = "https://api.openchargemap.io/v3/poi"
@@ -185,37 +189,56 @@ class RouteApi:
 
     async def chargers_osm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
         tag = OSM_SOCKET[connector]
-        found: dict[str, dict[str, Any]] = {}
-        for k in range(0, max(1, len(line) - 1), 120):
+        key = (connector, round(radius_km, 1), tuple((round(p[0], 3), round(p[1], 3)) for p in line))
+        hit = _CHARGER_CACHE.get(key)
+        if hit and time.monotonic() - hit[0] < CHARGER_CACHE_S:
+            return [dict(c) for c in hit[1]]
+        if len(line) < 2:
+            line = list(line) * 2
+        # one request for the whole route (several statements in one union), keeps us
+        # well inside the Overpass rate limit
+        parts = []
+        for k in range(0, len(line) - 1, 120):
             chunk = line[k : k + 121]
             if len(chunk) < 2:
-                chunk = chunk * 2
+                continue
             poly = ",".join(f"{p[0]:.5f},{p[1]:.5f}" for p in chunk)
-            q = (
-                f'[out:json][timeout:90];nwr["amenity"="charging_station"]["{tag}"]'
-                f"(around:{int(radius_km * 1000)},{poly});out center tags;"
-            )
-            data = None
-            last: Exception | None = None
+            parts.append(f'nwr["amenity"="charging_station"]["{tag}"](around:{int(radius_km * 1000)},{poly});')
+        q = "[out:json][timeout:120];(" + "".join(parts) + ");out center tags;"
+        data = None
+        last = ""
+        for attempt in range(3):
             for server in OVERPASS_SERVERS:
                 try:
                     async with self._s.post(
-                        server, data={"data": q}, headers={"User-Agent": USER_AGENT}, timeout=aiohttp.ClientTimeout(total=100)
+                        server, data={"data": q}, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                        timeout=aiohttp.ClientTimeout(total=130),
                     ) as r:
                         if r.status != 200:
-                            last = RouteApiError(f"Overpass HTTP {r.status}")
+                            body = (await r.text())[:200].replace("\n", " ")
+                            last = f"{server.split('/')[2]} HTTP {r.status}"
+                            _LOGGER.warning("Overpass %s antwortet %s: %s", server, r.status, body)
                             continue
                         data = await r.json(content_type=None)
                         break
                 except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-                    last = err
-            if data is None:
-                raise RouteApiError(f"OpenStreetMap-Ladesäulen nicht abrufbar ({last})")
-            for el in data.get("elements", []):
-                c = parse_osm(el, connector)
-                if c:
-                    found[c["id"]] = c
-        return list(found.values())
+                    last = f"{server.split('/')[2]}: {err!r}"
+                    _LOGGER.warning("Overpass %s nicht erreichbar: %r", server, err)
+            if data is not None:
+                break
+            await asyncio.sleep(5 * (attempt + 1))
+        if data is None:
+            raise RouteApiError(f"OpenStreetMap-Ladesäulen nicht abrufbar ({last})")
+        found: dict[str, dict[str, Any]] = {}
+        for el in data.get("elements", []):
+            c = parse_osm(el, connector)
+            if c:
+                found[c["id"]] = c
+        result = list(found.values())
+        _CHARGER_CACHE[key] = (time.monotonic(), [dict(c) for c in result])
+        if len(_CHARGER_CACHE) > 20:
+            _CHARGER_CACHE.pop(next(iter(_CHARGER_CACHE)))
+        return result
 
     async def chargers_ocm(self, line: list[Point], radius_km: float, connector: str) -> list[dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
