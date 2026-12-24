@@ -229,6 +229,7 @@ class RouteManager:
                     els = await api.overpass_country(code)
                 except RouteApiError as err:
                     self.db_error = str(err)
+                    self._push_update()
                     _LOGGER.info("%s (Versuch %s)", err, attempt + 1)
                     if pause is None:
                         break

@@ -154,13 +154,19 @@ async def build_profile(
         + 2
         + int(t_cum[-1] // 24)
     )
-    key = f"{[spts[i] for i in wx_idx]}{days}"
+    # rounded to ~10 km so the final route (with detours to the stops) hits the cache
+    key = f"{[(round(spts[i][0], 1), round(spts[i][1], 1)) for i in wx_idx]}{days}"
     wx = (weather_cache or {}).get(key) if weather_cache is not None else None
     if wx is None:
         wx = await api.weather([spts[i] for i in wx_idx], days)
         if weather_cache is not None and wx is not None:
             weather_cache.clear()
             weather_cache[key] = wx
+        elif wx is None and weather_cache:
+            # service busy (HTTP 429): reuse the forecast fetched for this trip moments ago
+            prev = next(iter(weather_cache.values()))
+            if len(prev) == len(wx_idx):
+                wx = prev
     if wx is None:
         warnings.append(
             f"Wetterprognose nicht verfügbar – mit {req.ambient_fallback:.0f} °C ohne Wind gerechnet."
@@ -438,7 +444,8 @@ async def plan_trip(
         culprit = _loop_charger(seq, route2.get("legs_km") or [], prof.s[-1])
         if culprit is None:
             try:
-                prof2, _ = await build_profile(api, req, route2, weather_cache)
+                prof2, w2 = await build_profile(api, req, route2, weather_cache)
+                warnings += [w for w in w2 if w not in warnings]
             except PlanError:
                 prof2 = prof
             break
@@ -451,7 +458,8 @@ async def plan_trip(
             warnings.append(
                 f"{culprit['name']} ist nur mit Umweg erreichbar (andere Fahrtrichtung?) – bitte prüfen."
             )
-            prof2, _ = await build_profile(api, req, route2, weather_cache)
+            prof2, w2 = await build_profile(api, req, route2, weather_cache)
+            warnings += [w for w in w2 if w not in warnings]
             break
         sol = retry
     if bad:

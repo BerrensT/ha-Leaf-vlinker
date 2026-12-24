@@ -65,17 +65,23 @@ class RouteApi:
     async def _get(
         self, url: str, params: dict[str, Any] | None = None, timeout: float = 30
     ) -> Any:
-        async with self._s.get(
-            url,
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=aiohttp.ClientTimeout(total=timeout),
-        ) as r:
-            if r.status != 200:
-                raise RouteApiError(
-                    f"{url.split('/')[2]} antwortet mit HTTP {r.status}"
-                )
-            return await r.json(content_type=None)
+        for attempt in range(3):
+            async with self._s.get(
+                url,
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as r:
+                if r.status == 429 and attempt < 2:
+                    pass  # rate limit: wait a moment and try again
+                elif r.status != 200:
+                    raise RouteApiError(
+                        f"{url.split('/')[2]} antwortet mit HTTP {r.status}"
+                    )
+                else:
+                    return await r.json(content_type=None)
+            await asyncio.sleep(3 * (attempt + 1))
+        raise RouteApiError(f"{url.split('/')[2]} antwortet mit HTTP 429")
 
     # ---------- addresses ----------
     async def geocode(self, text: str) -> tuple[Point, str]:

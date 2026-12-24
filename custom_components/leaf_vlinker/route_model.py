@@ -41,6 +41,7 @@ class VehicleProfile:
     drive_heat_k_per_kwh: float  # battery warming per kWh driven at 20 kW
     cool_tau_h: float  # cooling time constant towards ambient
     rapidgate: bool = False
+    cooling_max_c: float | None = None  # liquid cooling holds the pack at about this temperature
     default_cruise_kmh: float = 120
     default_max_soc: float = 90
     default_min_power_kw: float = 40
@@ -141,6 +142,7 @@ MG4 = VehicleProfile(
     charge_heat_k_per_kwh=0.30,
     drive_heat_k_per_kwh=0.15,
     cool_tau_h=4.0,
+    cooling_max_c=38.0,
     default_cruise_kmh=120,
     default_max_soc=90,
     default_min_power_kw=50,
@@ -219,6 +221,10 @@ class ChargeResult:
     limited_by_temp: bool
 
 
+def _cap(p: VehicleProfile, t: float) -> float:
+    return min(t, p.cooling_max_c) if p.cooling_max_c is not None else t
+
+
 def charge_session(
     p: VehicleProfile,
     soc_from: float,
@@ -245,7 +251,7 @@ def charge_session(
         minutes += e / kw * 60.0
         kwh += e
         max_kw = max(max_kw, kw)
-        t += e * p.charge_heat_k_per_kwh * (kw / 50.0)
+        t = _cap(p, t + e * p.charge_heat_k_per_kwh * (kw / 50.0))
         soc += step
     return ChargeResult(
         minutes,
@@ -275,7 +281,7 @@ def soc_after_charge(
             return soc + left / need
         left -= need
         soc += 1
-        t += e * p.charge_heat_k_per_kwh * (kw / 50.0)
+        t = _cap(p, t + e * p.charge_heat_k_per_kwh * (kw / 50.0))
     return min(100.0, soc)
 
 
@@ -286,7 +292,7 @@ def drive_heating(
     if hours <= 0:
         return batt_temp_c
     avg_kw = max(0.0, kwh) / hours
-    t = batt_temp_c + max(0.0, kwh) * p.drive_heat_k_per_kwh * (avg_kw / 20.0)
+    t = _cap(p, batt_temp_c + max(0.0, kwh) * p.drive_heat_k_per_kwh * (avg_kw / 20.0))
     return cool_down(p, t, ambient_c, hours)
 
 
