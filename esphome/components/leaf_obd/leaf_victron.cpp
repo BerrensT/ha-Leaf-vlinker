@@ -24,6 +24,7 @@ static constexpr size_t HEADER = 8;  // 10 len product(2) record counter(2) key0
 static constexpr uint16_t SCAN_INTERVAL = 512, SCAN_WINDOW = 512;
 static constexpr uint32_t LISTEN_MS = 4000;      // longest burst, normally the shunt is heard much sooner
 static constexpr uint32_t PAUSE_MS = 20000;      // between two bursts while the shunt is in reach
+static constexpr uint32_t HOME_CHECK_MS = 5000;   // home Wi-Fi: Home Assistant hears the shunt itself
 static constexpr uint32_t PAUSE_MAX_MS = 120000;  // out of reach: 20, 40, 80, 120 s
 static constexpr uint8_t RESTART_MISSES = 10;    // nothing heard that often: start the controller afresh
 static constexpr uint32_t ANSWER_TIMEOUT_MS = 2000;
@@ -125,6 +126,11 @@ void LeafVictron::loop() {
     return;
   this->wait_until_ = 0;
   if (this->step_ == PAUSE) {
+    if (this->parent_->in_home_wifi()) {
+      // the signal at the parking space is weak: the whole radio time for Wi-Fi
+      this->wait_until_ = (now + HOME_CHECK_MS) | 1;
+      return;
+    }
     const bool afresh = this->misses_ != 0 && this->misses_ % RESTART_MISSES == 0;
     this->step_ = afresh ? RESET : SCAN_ON;
   }

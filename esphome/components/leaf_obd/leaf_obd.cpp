@@ -244,6 +244,8 @@ void LeafObd::setup() {
   uint8_t fails = 0;
   if (this->pref_.load(&fails))
     this->fail_boots_ = fails;
+  this->proven_pref_ = global_preferences->make_preference<bool>(fnv1_hash("leaf_obd_proven"));
+  this->proven_pref_.load(&this->proven_);
   if (this->fail_boots_ >= FAIL_BOOTS_LIMIT) {
     this->tx_blocked_ = true;
     ESP_LOGW(TAG, "Transmit lock is on (%u starts without any answer) - only listening", (unsigned) this->fail_boots_);
@@ -511,6 +513,7 @@ void LeafObd::next_request_() {
 // frame endlessly. The watchdog aborts that within ~100 ms. Before the first answer of a start this
 // sets the transmit lock for the rest of the start; after FAIL_BOOTS_LIMIT such starts in a row it
 // stays on until "Sendesperre aufheben" is pressed. Listening (and the TF card log) goes on.
+// Once this board got an answer the wiring is proven: a fault then only pauses the polling (pause_).
 void LeafObd::check_bus_(uint32_t now) {
   if (this->tx_blocked_ || now - this->last_bus_check_ < 10)
     return;
@@ -546,13 +549,13 @@ void LeafObd::check_bus_(uint32_t now) {
   const char *why = bus_off ? "bus-off" : (hung ? "nobody acknowledges" : "error counter");
   this->abort_tx_();
   this->stuck_since_ = 0;
-  if (!this->any_reply_) {
+  if (!this->any_reply_ && !this->proven_) {
     this->fault_ = fault;
     this->faults_++;
     this->trip_tx_block_(why);
   } else if (!this->sleeping_) {
     this->pause_(now, fault);
-    ESP_LOGW(TAG, "CAN fault after answers (%s, error counter %u) - sending pauses", why, (unsigned) tec);
+    ESP_LOGW(TAG, "CAN fault (%s, error counter %u) - sending pauses", why, (unsigned) tec);
   }
 }
 
@@ -718,6 +721,11 @@ void LeafObd::finish_request_(bool ok) {
   const bool got = ok && req != nullptr && !this->rx_buf_.empty();
   if (got && !this->any_reply_) {
     this->any_reply_ = true;  // wiring proven: CAN-High/Low are right
+    if (!this->proven_) {
+      this->proven_ = true;
+      this->proven_pref_.save(&this->proven_);
+      global_preferences->sync();
+    }
     if (this->fail_boots_ != 0) {
       this->fail_boots_ = 0;
       this->pref_.save(&this->fail_boots_);
@@ -1083,11 +1091,19 @@ void LeafObd::send_records_(uint32_t now) {
   }
 #endif
 #ifdef USE_LEAF_OBD_UPLOAD
-  if (this->pending_records() == 0 || !wifi::global_wifi_component->is_connected())
-    return;
-  char ssid[wifi::SSID_BUFFER_SIZE];
-  if (this->home_ssid_.empty() || this->home_ssid_ != wifi::global_wifi_component->wifi_ssid_to(ssid))
+  if (this->pending_records() != 0 && wifi::global_wifi_component->is_connected() && !this->in_home_wifi())
     this->upload_step_();
+#endif
+}
+
+bool LeafObd::in_home_wifi() const {
+#ifdef USE_LEAF_OBD_UPLOAD
+  if (this->home_ssid_.empty() || !wifi::global_wifi_component->is_connected())
+    return false;
+  char ssid[wifi::SSID_BUFFER_SIZE];
+  return this->home_ssid_ == wifi::global_wifi_component->wifi_ssid_to(ssid);
+#else
+  return false;
 #endif
 }
 

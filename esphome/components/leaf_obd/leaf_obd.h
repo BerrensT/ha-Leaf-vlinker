@@ -102,6 +102,7 @@ class LeafObd : public Component {
   uint8_t can_state() const { return this->tx_blocked_ ? 3 : (this->sleeping_ ? 2 : (this->any_reply_ ? 1 : 0)); }
   Fault last_fault() const { return this->fault_; }
   uint16_t faults() const { return this->faults_; }
+  bool in_home_wifi() const;
   void clear_tx_block();
   bool driving() const { return this->driving_; }
   // driving gear seen in the last cycle, or a strong discharge in the last minute (for "Leaf zu Hause")
@@ -350,6 +351,8 @@ class LeafObd : public Component {
   uint32_t stuck_since_{0};
   uint32_t last_bus_check_{0};
   ESPPreferenceObject pref_;
+  bool proven_{false};  // answers were received with this wiring at some time (kept in flash)
+  ESPPreferenceObject proven_pref_;
 
   // ISO-TP state of the request in flight
   const Request *active_{nullptr};
