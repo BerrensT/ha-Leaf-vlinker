@@ -17,12 +17,15 @@ class FakeApi:
         self.off = offset_km
         self.fail_weather = fail_weather
         self.calls = []
+        self.loop_at: list = []  # charger points only reachable with a turning loop
+        self.loop_km = 0.0
 
     async def route(self, pts, exclude=None):
         self.calls.append(("route", len(pts)))
         out = [pts[0]]
-        seg_m, seg_s = [], []
+        seg_m, seg_s, legs = [], [], []
         for a, b in zip(pts, pts[1:]):
+            legs.append(haversine(a, b) + (self.loop_km if (b[1] > 8.0 and b in self.loop_at) else 0.0))
             n = max(2, int(abs(b[0] - a[0]) * 111 / 0.5))
             for k in range(1, n + 1):
                 p = (a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n)
@@ -31,7 +34,7 @@ class FakeApi:
                 seg_m.append(d)
                 seg_s.append(d / (110 / 3.6))
         return {"points": out, "seg_m": seg_m, "seg_s": seg_s, "distance_km": sum(seg_m) / 1000,
-                "duration_h": sum(seg_s) / 3600, "excluded": bool(exclude)}
+                "duration_h": sum(seg_s) / 3600, "excluded": bool(exclude), "legs_km": legs}
 
     async def elevations(self, pts):
         return [200 + 50 * math.sin(i / 20) for i in range(len(pts))]

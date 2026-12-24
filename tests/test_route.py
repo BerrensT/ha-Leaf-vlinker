@@ -99,6 +99,18 @@ async def test_plan_leaf_long_trip_with_stops():
     assert api.calls.count(("chargers", api.calls[1][1])) == 1
 
 
+async def test_charger_behind_a_loop_is_replaced():
+    api = FakeApi(every_km=40, power=50)
+    first, _ = await plan_trip(api, _req(LEAF, 350, 90, 35))
+    bad = first["stopps"][0]
+    api2 = FakeApi(every_km=40, power=50)
+    api2.loop_at = [(bad["lat"], bad["lon"])]
+    api2.loop_km = 25.0
+    second, _ = await plan_trip(api2, _req(LEAF, 350, 90, 35))
+    assert bad["id"] not in [s["id"] for s in second["stopps"]]
+    assert all(s["soc_ankunft"] >= 9.5 for s in second["stopps"])
+
+
 async def test_plan_short_trip_needs_no_stop():
     plan, _ = await plan_trip(FakeApi(), _req(MG4, 100, 80, 61.7))
     assert plan["stopps"] == []

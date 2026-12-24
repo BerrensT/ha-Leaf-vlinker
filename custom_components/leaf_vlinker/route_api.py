@@ -118,6 +118,7 @@ class RouteApi:
                     "distance_km": rt["distance"] / 1000.0,
                     "duration_h": rt["duration"] / 3600.0,
                     "excluded": bool(exclude) and "exclude" in attempt_params,
+                    "legs_km": [lg.get("distance", 0) / 1000.0 for lg in rt["legs"]],
                 }
         raise RouteApiError(f"Routing nicht erreichbar: {last}")
 

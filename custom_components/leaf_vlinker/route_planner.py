@@ -186,6 +186,19 @@ async def build_profile(
     return RouteProfile(spts, samples, cum_e, t_cum, ambient, elev, hw, rain, speed), warnings
 
 
+def _loop_charger(seq: list[tuple[float, Point, dict[str, Any] | None]], legs_km: list[float], total_km: float) -> dict[str, Any] | None:
+    """The first charger whose leg to or from it is much longer than expected (turning loop)."""
+    marks = [(0.0, None)] + [(s, c) for s, _, c in seq] + [(total_km, None)]
+    if len(legs_km) != len(marks) - 1:
+        return None
+    for k, leg in enumerate(legs_km):
+        (s0, c0), (s1, c1) = marks[k], marks[k + 1]
+        allow = max(0.0, s1 - s0) + 2.0 * sum(c["detour_km"] for c in (c0, c1) if c) + 4.0
+        if leg > allow * 1.05:
+            return c1 or c0
+    return None
+
+
 def _hour_value(arr: list[Any], h: int, default: float) -> float:
     v = arr[h] if h < len(arr) else None
     return default if v is None else float(v)
@@ -338,21 +351,44 @@ async def plan_trip(api: RouteApi, req: PlanRequest) -> tuple[dict[str, Any], Pl
     if relaxed:
         warnings.append("Nur machbar mit Laden bis 100 % und Reserve bis 5 % – knapp!")
 
-    # final route through the chosen chargers
-    stop_cands = [st.node.ref for st in sol.stops]
-    if stop_cands:
+    # final route through the chosen chargers; a charger that the road only reaches with a
+    # big loop (rest area on the other side of the motorway) is dropped and the stops re-chosen
+    prof2 = prof
+    bad: set[str] = set()
+    for _attempt in range(4):
+        stop_cands = [st.node.ref for st in sol.stops]
+        if not stop_cands:
+            prof2 = prof
+            break
         via_s = [project(prof.points, prof.s, v.point)[0] for v in req.via]
-        seq: list[tuple[float, Point]] = [(s, v.point) for s, v in zip(via_s, req.via)]
-        seq += [(c["s_km"], (c["lat"], c["lon"])) for c in stop_cands]
+        seq: list[tuple[float, Point, dict[str, Any] | None]] = [(s, v.point, None) for s, v in zip(via_s, req.via)]
+        seq += [(c["s_km"], (c["lat"], c["lon"]), c) for c in stop_cands]
         seq.sort(key=lambda x: x[0])
         try:
-            route2 = await api.route([req.start.point] + [p for _, p in seq] + [req.destination.point], exclude if route.get("excluded") else None)
-            prof2, _ = await build_profile(api, req, route2, weather_cache)
-        except (RouteApiError, PlanError):
-            prof2 = prof
+            route2 = await api.route(
+                [req.start.point] + [p for _, p, _ in seq] + [req.destination.point], exclude if route.get("excluded") else None
+            )
+        except RouteApiError:
             warnings.append("Feinroute über die Ladesäulen nicht abrufbar – Umwege geschätzt.")
-    else:
-        prof2 = prof
+            prof2 = prof
+            break
+        culprit = _loop_charger(seq, route2.get("legs_km") or [], prof.s[-1])
+        if culprit is None:
+            try:
+                prof2, _ = await build_profile(api, req, route2, weather_cache)
+            except PlanError:
+                prof2 = prof
+            break
+        bad.add(culprit["id"])
+        nodes = [nd for nd in nodes if nd.ref["id"] not in bad]
+        retry = optimize(req.vehicle, opt_prof, nodes, _params(req, cap, batt0, relaxed))
+        if retry is None:
+            warnings.append(f"{culprit['name']} ist nur mit Umweg erreichbar (andere Fahrtrichtung?) – bitte prüfen.")
+            prof2, _ = await build_profile(api, req, route2, weather_cache)
+            break
+        sol = retry
+    if bad:
+        cands = [c for c in cands if c["id"] not in bad]
 
     result, state = simulate(req, prof2, cap, batt0, list(sol.stops), cands, relaxed)
     # home charging advice (what a higher start SOC would bring)
@@ -423,6 +459,8 @@ def simulate(
         if need > max_soc + 0.5:
             warnings.append(f"Etappe nach {c['name']} ist knapp: Ankunft unter {target:.0f} %.")
         arrive = soc
+        if arrive < min_c - 1.0:
+            warnings.append(f"Achtung: {c['name']} wird nur mit {arrive:.0f} % erreicht.")
         ch = charge_session(req.vehicle, arrive, depart, cap, batt, c["power_used_kw"])
         cost = ch.kwh / CHARGE_EFFICIENCY * req.price_kwh
         arrive_t = dep + timedelta(hours=t_h)
