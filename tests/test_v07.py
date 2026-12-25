@@ -314,3 +314,61 @@ async def test_webhook_automation_hands_over_records(hass: HomeAssistant, fake_e
         hass.bus.async_fire("esphome.leaf_obd_record", {"payload": payload, "quelle": "hotspot"})
         await hass.async_block_till_done()
         assert int(_st(hass, "sensor.leaf_akku_kilometerstand")) == km
+
+
+async def test_hotspot_gap_does_not_split_a_trip(hass: HomeAssistant, fake_elm) -> None:  # noqa: F811
+    """No record for 5 min closes the trip, but records delivered later continue and replace it."""
+    trips = []
+    hass.bus.async_listen("leaf_vlinker_fahrt", lambda e: trips.append(dict(e.data)))
+    entry = await _setup(hass)
+    entry.runtime_data.tracker.costs["preis_zuhause"] = 0.30
+    lines = leaf.payload_from_lines(ZE1_2101, "7BB")
+    at = lines.index(b"\x61\x01") + 2 + 31  # SOC in the reply to 21 01
+    t0 = int(datetime.now().timestamp()) - 3600
+
+    async def rec(minute, km, cycle=None):
+        c = cycle or minute + 1
+        batt = lines[:at] + round((80 - (km - 100) * 0.6) * 10000).to_bytes(3, "big") + lines[at + 3:]
+        r = {"79B:2101": batt.hex().upper(), "797:221304": "62130480", "797:22114E": "62114E00",
+             "743:220E01": "620E01" + km.to_bytes(3, "big").hex().upper()}
+        hass.bus.async_fire("esphome.leaf_obd_record", {"quelle": "hotspot", "payload": json.dumps(
+            {"s": 1000 + minute, "t": t0 + minute * 60, "c": c, "k": "zyklus", "r": r})})
+        await hass.async_block_till_done()
+
+    async def silence():
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+        await hass.async_block_till_done()
+
+    for m, km in ((0, 100), (1, 101), (2, 102)):
+        await rec(m, km)
+    await silence()  # hotspot gone, the car is still driving
+    assert [t["km"] for t in trips] == [2] and "ersetzt" not in trips[0]
+    assert _st(hass, "binary_sensor.leaf_akku_fahrt_lauft") == "off"
+    assert _st(hass, "sensor.leaf_akku_letzte_fahrt_strecke") == "2"
+
+    for m, km in ((3, 103), (4, 105), (5, 107)):
+        await rec(m, km)
+    assert _st(hass, "binary_sensor.leaf_akku_fahrt_lauft") == "on"
+    await silence()  # a second gap
+    assert trips[1]["km"] == 7 and trips[1]["start"] == trips[0]["start"]
+    assert trips[1]["ersetzt"] == trips[0]["ende"]
+
+    await rec(6, 110)
+    await rec(20, 110, cycle=1)  # 14 min later: the car was switched off in between
+    assert [t["km"] for t in trips] == [2, 7, 10]
+    assert trips[2]["ersetzt"] == trips[1]["ende"]
+
+    await rec(21, 115, cycle=2)
+    await silence()
+    await rec(40, 115, cycle=1)  # gap longer than a session: nothing is continued
+    await rec(41, 119, cycle=2)
+    await silence()
+    assert [t["km"] for t in trips] == [2, 7, 10, 5, 4]
+    assert "ersetzt" not in trips[3] and "ersetzt" not in trips[4]
+    # the parts that were replaced are not counted twice
+    tr = entry.runtime_data.tracker
+    month = tr.month_costs(dt_util.as_local(dt_util.utc_from_timestamp(t0)))
+    assert month["km"] == 19 and month["fahrten"] == 3
+    assert [x["km"] for x in tr.samples if x["quelle"] == "fahrt"] == [10, 5, 4]
+    assert [x["km"] for x in entry.runtime_data.trip_stats] == [10, 5, 4]
+    assert trips[2]["kwh_100km"] == pytest.approx(trips[0]["kwh_100km"], abs=1)

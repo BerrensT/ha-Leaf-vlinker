@@ -34,11 +34,13 @@ Abfragen wie LeafSpy, nur direkt in HA über den vorhandenen Bluetooth-Proxy.
 
 ### Ereignisse für Automationen
 
-* `leaf_vlinker_fahrt`: start, ende, dauer_min, km, kwh, kwh_100km, soc_start, soc_ende, km_stand
+* `leaf_vlinker_fahrt`: start, ende, dauer_min, km, kwh, kwh_100km, soc_start, soc_ende, km_stand; `ersetzt` (ab 0.7.3): Ende der vorher gemeldeten Teilfahrt, die dieses Ereignis ersetzt
 * `leaf_vlinker_ladung`: start, ende, dauer_min, kwh_akku, soc_start, soc_ende, typ, max_kw, max_temp, km_stand
 * `leaf_vlinker_reifen` (ab 0.6.0): rad, druck_20c_bar, abweichung_zu_anderen_bar, veraenderung_bar, bar_je_30_tage, befund
 
 Eine Fahrt beginnt, wenn das Auto „an“ meldet, und endet beim Abschalten oder bei Ladebeginn.
+Kommen unterwegs 5 Minuten lang keine Datensätze des Loggers (z. B. Hotspot weg), wird die Fahrt vorläufig
+gemeldet. Schickt der Logger den Rest später nach, läuft sie weiter und das nächste Ereignis ersetzt das erste.
 
 Werte bleiben stehen, während der Leaf schläft (auch über HA-Neustarts).
 Der SOH-Verlauf wird einmal pro Tag gespeichert; der Jahrestrend erscheint nach
