@@ -179,6 +179,24 @@ text_sensor:
           return std::string(t);
       }
 
+  - platform: template
+    name: Hotspot-Verlauf   # seit dem Einschalten; hilft bei der Suche nach Funklöchern
+    icon: mdi:access-point-network
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      if (id(leaf).hotspot_joins() == 0)
+        return std::string("auf dieser Fahrt nicht verbunden");
+      char t[120];
+      int n = snprintf(t, sizeof(t), "%u gesendet, %u Fehlversuche, %u× verbunden", (unsigned) id(leaf).uploaded(),
+                       (unsigned) id(leaf).upload_failures(), (unsigned) id(leaf).hotspot_joins());
+      if (id(leaf).hotspot_lost_time() != 0 && n < (int) sizeof(t)) {
+        auto at = ESPTime::from_epoch_local(id(leaf).hotspot_lost_time());
+        snprintf(t + n, sizeof(t) - n, ", zuletzt weg %02u:%02u (%s)", at.hour, at.minute,
+                 id(leaf).hotspot_lost_status() == 0 ? "ohne Fehler" : "nach Fehlern");
+      }
+      return std::string(t);
+
 sensor:
   - platform: template
     name: Freier Speicher
