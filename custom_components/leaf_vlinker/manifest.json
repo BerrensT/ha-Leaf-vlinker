@@ -31,5 +31,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/BerrensT/ha-leaf-vlinker/issues",
   "requirements": [],
-  "version": "0.7.2"
+  "version": "0.7.3"
 }

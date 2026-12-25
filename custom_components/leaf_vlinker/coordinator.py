@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import datetime, timedelta
 import json
 import logging
@@ -127,6 +128,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.at_home: bool | None = None  # set by the "Zu Hause" tracker entity
         self._esp_last: tuple[datetime, int] | None = None
         self._esp_timer: CALLBACK_TYPE | None = None
+        # state before a session was closed only because no record arrived: (last record, state, closed events)
+        self._esp_paused: tuple[tuple[datetime, int], dict[str, Any], dict[str, str]] | None = None
+        self._replaces: dict[str, str] = {}  # kind -> end of the event that the next one replaces
         self._esp_scan: tuple[int, dict[str, Any]] | None = None
         self._scan_requested = False
         self._afterrun_until: datetime | None = None  # window for one read-out after switch-off
@@ -240,6 +244,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.cell_stats = stored.get("cell_stats")
         self.tyres = insights.TyreMonitor(stored.get("tyres"))
         self.tyre_check = stored.get("tyre_check")
+        self._replaces = stored.get("replaces", {})
         self.trip_stats = stored.get("trip_stats", [])
         self.dc_charges = stored.get("dc_charges", [])
         self.dc_total = stored.get("dc_total", len(self.dc_charges))
@@ -406,6 +411,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.gatt_info = elm.gatt_info
             self.connected = True
             self.source = "ble"
+            self._esp_paused = None
             self._set_status(STATUS_ACTIVE)
             interval = int(self._opt(CONF_INTERVAL, DEFAULT_INTERVAL))
 
@@ -675,7 +681,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ts = rec.get("t") or 0
         now = dt_util.as_local(dt_util.utc_from_timestamp(ts)) if ts > 1_600_000_000 else dt_util.now()
         cycle = rec.get("c") or 0
-        last = self._esp_last
+        last = self._esp_last = self._esp_last or self._esp_resume(now, cycle)
         if last is not None and ((now - last[0]).total_seconds() > ESP_SESSION_GAP or cycle < last[1]):
             self._session_end(last[0])  # car was switched off in between
             self._last_iv = None
@@ -827,10 +833,46 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _esp_timeout(self, _now: datetime) -> None:
         self._esp_timer = None
         if self._esp_last is not None and (dt_util.now() - self._esp_last[0]).total_seconds() >= ESP_SESSION_GAP - 5:
-            self._session_end(self._esp_last[0])
+            # switched off, or only the hotspot is gone: the logger may still deliver the rest of the trip
+            state = self._session_state()
+            closed = self._session_end(self._esp_last[0])
+            self._esp_paused = (self._esp_last, state, closed)
             self._esp_last = None
             self.async_update_listeners()
         self._evaluate()
+
+    def _session_state(self) -> dict[str, Any]:
+        """Everything the end of a session changes (see ``_esp_resume``)."""
+        return deepcopy({
+            "tracker": self.tracker.as_dict(),
+            "tyres": self.tyres.as_dict(),
+            "tyre_check": self.tyre_check,
+            "trip_stats": self.trip_stats,
+            "dc_charges": self.dc_charges,
+            "dc_total": self.dc_total,
+            "dc_curve": self.dc_curve,
+            "replaces": self._replaces,
+        })
+
+    def _esp_resume(self, now: datetime, cycle: int) -> tuple[datetime, int] | None:
+        """Continue a session that was closed because the hotspot was gone, not because the car was off.
+
+        The logger keeps its records and sends them later. If the next one directly follows the last
+        one before the pause, trip or charge go on, and their final event replaces the first one.
+        """
+        paused, self._esp_paused = self._esp_paused, None
+        if paused is None:
+            return None
+        last, state, closed = paused
+        if not 0 <= (now - last[0]).total_seconds() <= ESP_SESSION_GAP or cycle < last[1]:
+            return None
+        self.tracker = tracker.Tracker(state["tracker"])
+        warned = self.tyres.warned  # a tyre warning is not sent twice
+        self.tyres = insights.TyreMonitor({**state["tyres"], "warned": warned})
+        for key in ("tyre_check", "trip_stats", "dc_charges", "dc_total", "dc_curve"):
+            setattr(self, key, state[key])
+        self._replaces = {**state["replaces"], **closed}
+        return last
 
     # ------------------------------------------------------------- full scan
     async def _raw(self, elm: ElmBle, tx: str, rx: str, request: str) -> bytes | None:
@@ -974,14 +1016,18 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.history, self.data.get("qc_count"), self.data.get("l1l2_count")),
         }
 
-    def _session_end(self, now: datetime) -> None:
-        """The car was switched off (or the connection ended): close trip, charge and tyre trip."""
+    def _session_end(self, now: datetime) -> dict[str, str]:
+        """The car was switched off (or the connection ended): close trip, charge and tyre trip.
+
+        Returns the end time of every trip/charge event that was sent.
+        """
         events = self.tracker.session_ended(now)
         if self.tyres.finish() is not None:
             self.tyre_check, new = self.tyres.analyze(now)
             for ev in new:
                 events.append(("reifen", ev))
         self._handle_events(events)
+        return {kind: data["ende"] for kind, data in events if kind in ("fahrt", "ladung")}
 
     def _insights(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "fahrt" and (rec := insights.trip_record(data)) is not None:
@@ -996,6 +1042,8 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _handle_events(self, events: list[tuple[str, dict[str, Any]]]) -> None:
         for kind, data in events:
             self._insights(kind, data)
+            if kind in self._replaces:
+                data = {**data, "ersetzt": self._replaces.pop(kind)}
             self.hass.bus.async_fire(f"{DOMAIN}_{kind}", data)
             _LOGGER.info("Leaf %s: %s", kind, data)
         self._merge(self._tracking_values())
@@ -1021,6 +1069,7 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "broadcasts": self.broadcasts,
                 "tyres": self.tyres.as_dict(),
                 "tyre_check": self.tyre_check,
+                "replaces": self._replaces,
                 "trip_stats": self.trip_stats,
                 "dc_charges": self.dc_charges,
                 "dc_total": self.dc_total,
