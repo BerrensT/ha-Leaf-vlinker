@@ -38,6 +38,32 @@
           "gate_voltage_off": "Disconnect immediately below this voltage.",
           "new_ah": "40 kWh: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
         }
+      },
+      "route": {
+        "title": "Route planner",
+        "description": "Leaf (CHAdeMO) + MG4 (CCS).",
+        "data": {
+          "leaf_soc_entity": "Leaf: state of charge (BMS %)",
+          "leaf_soc_fallback_entity": "Leaf: state of charge fallback",
+          "leaf_capacity_entity": "Leaf: usable energy (kWh)",
+          "leaf_batt_temp_entity": "Leaf: battery temperature",
+          "leaf_position_entity": "Leaf: position (parked)",
+          "leaf_position_driving_entity": "Leaf: position while driving (phone)",
+          "leaf_charging_entity": "Leaf: charging mode / charging",
+          "mg4_soc_entity": "MG4: state of charge",
+          "mg4_position_entity": "MG4: position",
+          "mg4_charging_entity": "MG4: charging",
+          "price_away_entity": "Price per kWh on the road",
+          "weather_entity": "Weather (fallback temperature)",
+          "mg4_capacity_kwh": "MG4: usable capacity",
+          "notify_service": "Push notifications to (notify.…)",
+          "live_activity": "Live Activity on the iPhone / CarPlay",
+          "ocm_api_key": "Open Charge Map API key (optional)"
+        },
+        "data_description": {
+          "ocm_api_key": "Optional: adds Open Charge Map stations and their live operating status. Free key at openchargemap.org.",
+          "notify_service": "Mobile app notify service, e.g. notify.mobile_app_my_iphone"
+        }
       }
     },
     "error": {
@@ -67,6 +93,32 @@
           "gate_voltage_on": "With the DC/DC converter running (car on or charging) the 12 V battery sits above ~13.5 V.",
           "gate_voltage_off": "Disconnect immediately below this voltage.",
           "new_ah": "40 kWh: 115 Ah, 62 kWh: 176 Ah, 30 kWh: 79 Ah, 24 kWh: 66 Ah."
+        }
+      },
+      "route": {
+        "title": "Route planner",
+        "description": "Leaf (CHAdeMO) + MG4 (CCS).",
+        "data": {
+          "leaf_soc_entity": "Leaf: state of charge (BMS %)",
+          "leaf_soc_fallback_entity": "Leaf: state of charge fallback",
+          "leaf_capacity_entity": "Leaf: usable energy (kWh)",
+          "leaf_batt_temp_entity": "Leaf: battery temperature",
+          "leaf_position_entity": "Leaf: position (parked)",
+          "leaf_position_driving_entity": "Leaf: position while driving (phone)",
+          "leaf_charging_entity": "Leaf: charging mode / charging",
+          "mg4_soc_entity": "MG4: state of charge",
+          "mg4_position_entity": "MG4: position",
+          "mg4_charging_entity": "MG4: charging",
+          "price_away_entity": "Price per kWh on the road",
+          "weather_entity": "Weather (fallback temperature)",
+          "mg4_capacity_kwh": "MG4: usable capacity",
+          "notify_service": "Push notifications to (notify.…)",
+          "live_activity": "Live Activity on the iPhone / CarPlay",
+          "ocm_api_key": "Open Charge Map API key (optional)"
+        },
+        "data_description": {
+          "ocm_api_key": "Optional: adds Open Charge Map stations and their live operating status. Free key at openchargemap.org.",
+          "notify_service": "Mobile app notify service, e.g. notify.mobile_app_my_iphone"
         }
       }
     }
@@ -403,6 +455,36 @@
       },
       "range_today": {
         "name": "Range today (weather)"
+      },
+      "route_status": {
+        "name": "Status",
+        "state": {
+          "bereit": "Ready",
+          "plant": "Planning",
+          "geplant": "Planned",
+          "unterwegs": "Driving",
+          "laedt": "Charging",
+          "angekommen": "Arrived",
+          "fehler": "Error"
+        }
+      },
+      "route_arrival_soc": {
+        "name": "Arrival state of charge"
+      },
+      "route_arrival_time": {
+        "name": "Arrival"
+      },
+      "route_remaining_km": {
+        "name": "Remaining distance"
+      },
+      "route_next_stop": {
+        "name": "Next charging stop"
+      },
+      "route_next_stop_soc": {
+        "name": "Charge at next stop"
+      },
+      "route_stops": {
+        "name": "Charging stops"
       }
     },
     "binary_sensor": {
@@ -452,6 +534,15 @@
       },
       "full_scan": {
         "name": "Full read-out"
+      },
+      "route_start": {
+        "name": "Start trip"
+      },
+      "route_stop": {
+        "name": "End trip"
+      },
+      "route_replan": {
+        "name": "Re-plan"
       }
     },
     "device_tracker": {

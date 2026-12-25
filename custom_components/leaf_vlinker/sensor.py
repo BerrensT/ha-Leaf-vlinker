@@ -27,7 +27,8 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import LeafConfigEntry, derived, insights
+from .route_entities import route_sensors
+from . import LeafConfigEntry, is_route_entry, derived, insights
 from .const import STATUSES
 from .coordinator import LeafCoordinator
 from .entity import LeafEntity
@@ -247,6 +248,9 @@ SENSORS: tuple[LeafSensorDescription, ...] = (
 async def async_setup_entry(
     hass: HomeAssistant, entry: LeafConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
+    if is_route_entry(entry):
+        async_add_entities(route_sensors(entry.runtime_data))  # type: ignore[arg-type]
+        return
     coordinator = entry.runtime_data
     entities: list[SensorEntity] = [LeafSensor(coordinator, d) for d in SENSORS]
     entities += [LeafCellSensor(coordinator, i) for i in range(1, NUM_CELLS + 1)]
