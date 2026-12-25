@@ -35,6 +35,11 @@
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include "esphome/components/wifi/wifi_component.h"
+#if __has_include(<lwip/dns.h>)
+#include <lwip/dns.h>
+#include <lwip/sockets.h>
+#define LEAF_OBD_HAS_LWIP 1
+#endif
 #endif
 
 #ifdef USE_API_HOMEASSISTANT_SERVICES
@@ -72,7 +77,9 @@ static constexpr uint8_t FAULT_BITS = 0xAF;       // status bits of a fault code
 static constexpr uint8_t UP_IDLE = 0, UP_QUEUED = 1, UP_OK = 2, UP_FAILED = 3;
 static constexpr uint32_t UP_TIMEOUT_MS = 10000;
 static constexpr uint32_t UP_IDLE_CLOSE_MS = 70000;  // no record for this long: close the TLS connection (~40 kB RAM)
-static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 120000;
+static constexpr uint32_t UP_BACKOFF_MIN_MS = 5000, UP_BACKOFF_MAX_MS = 30000;
+// An iPhone drops other makers' devices after 90 s without network traffic and then hides its hotspot
+static constexpr uint32_t LINK_CHECK_MS = 1000, LINK_ALIVE_MS = 20000;
 static constexpr uint32_t TEST_JOIN_MS = 300000;  // hotspot test: an iPhone shows its hotspot only now and then
 static constexpr uint32_t TEST_SETTLE_MS = 1500;  // between switching Wi-Fi off and on
 static constexpr uint8_t TEST_TRIES = 3;
@@ -305,6 +312,7 @@ void LeafObd::loop() {
   this->upload_poll_();
 #ifdef USE_LEAF_OBD_UPLOAD
   this->hotspot_test_step_(now);
+  this->hotspot_link_step_(now);
 #endif
   this->send_records_(now);
 #ifdef USE_LEAF_OBD_SD
@@ -385,13 +393,15 @@ static std::string json_num(float x, int decimals) {
   return buf;
 }
 
+uint32_t LeafObd::clock_time_() {
+  if (this->clock_ == nullptr)
+    return 0;
+  auto t = this->clock_->now();
+  return t.is_valid() ? t.timestamp : 0;
+}
+
 std::string LeafObd::record_head_(const char *kind) {
-  uint32_t ts = 0;
-  if (this->clock_ != nullptr) {
-    auto t = this->clock_->now();
-    if (t.is_valid())
-      ts = t.timestamp;
-  }
+  const uint32_t ts = this->clock_time_();
   this->record_no_++;
   return fmt("{\"s\":%u,\"t\":%u,\"c\":%u,\"k\":\"%s\",\"r\":{", (unsigned) this->record_no_, (unsigned) ts,
              (unsigned) this->cycle_, kind);
@@ -1233,11 +1243,13 @@ void LeafObd::upload_poll_() {
   if (st == UP_OK) {
     this->mark_sent_();
     this->up_ok_++;
+    this->up_fail_row_ = 0;
     this->up_backoff_ = 0;
     std::string().swap(this->up_body_);
     this->up_state_.store(UP_IDLE);
   } else if (st == UP_FAILED) {
     this->up_fail_++;
+    this->up_fail_row_++;
     this->has_current_ = false;  // stays pending, the next attempt starts with it again
     this->up_backoff_ = this->up_backoff_ == 0 ? UP_BACKOFF_MIN_MS : std::min(this->up_backoff_ * 2, UP_BACKOFF_MAX_MS);
     this->up_retry_at_ = millis() + this->up_backoff_;
@@ -1246,6 +1258,54 @@ void LeafObd::upload_poll_() {
     std::string().swap(this->up_body_);
     this->up_state_.store(UP_IDLE);
   }
+}
+
+// ------------------------------------------------------------ hotspot link
+// Keeps the hotspot open while uploads fail (no mobile network) and remembers when it was lost.
+void LeafObd::hotspot_link_step_(uint32_t now) {
+  if (this->upload_url_.empty() || this->test_step_ != T_IDLE || now - this->link_check_at_ < LINK_CHECK_MS)
+    return;
+  this->link_check_at_ = now;
+  const bool hotspot = wifi::global_wifi_component->is_connected() && !this->in_home_wifi();
+  if (hotspot != this->link_up_) {
+    this->link_up_ = hotspot;
+    if (hotspot) {
+      if (this->link_joins_++ != 0)
+        this->link_gap_s_ += (now - this->link_lost_at_) / 1000;
+      this->up_backoff_ = 0;  // new connection: send right away
+      this->link_alive_at_ = now;
+    } else {
+      this->link_lost_at_ = now;
+      this->link_lost_time_ = this->clock_time_();
+      this->link_lost_status_ = this->up_fail_row_ != 0 ? this->up_status_.load() : 0;
+      ESP_LOGW(TAG, "Hotspot lost after %u failed uploads in a row", (unsigned) this->up_fail_row_);
+    }
+  }
+  if (hotspot && now - this->link_alive_at_ >= LINK_ALIVE_MS) {
+    this->link_alive_at_ = now;
+    this->link_alive_();
+  }
+}
+
+// One DNS question (27 bytes) to the name server of the hotspot; the answer is not needed.
+void LeafObd::link_alive_() {
+  this->link_alives_++;
+#ifdef LEAF_OBD_HAS_LWIP
+  static const uint8_t QUERY[] = {0x4C, 0x46, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0,   0, 5,
+                                  'a',  'p',  'p',  'l',  'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1};
+  const ip_addr_t *dns = dns_getserver(0);
+  if (dns == nullptr || ip_addr_isany(dns))
+    return;
+  const int fd = lwip_socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return;
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = lwip_htons(53);
+  to.sin_addr.s_addr = ip_2_ip4(dns)->addr;
+  lwip_sendto(fd, QUERY, sizeof(QUERY), MSG_DONTWAIT, (const sockaddr *) &to, sizeof(to));
+  lwip_close(fd);
+#endif
 }
 
 // ------------------------------------------------------------ hotspot test

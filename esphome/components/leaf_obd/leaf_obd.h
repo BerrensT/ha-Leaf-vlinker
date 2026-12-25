@@ -66,6 +66,13 @@ class LeafObd : public Component {
   uint32_t hotspot_test_seconds() const { return this->test_seconds_; }  // until connected
   int hotspot_test_rssi() const { return this->test_rssi_; }
   int hotspot_test_status() const { return this->up_status_.load(); }  // HTTP status, -1 = no connection
+  /// The hotspot since the start of the logger: how often joined, seconds without it in between, when
+  /// it was lost the last time (Unix time, 0 = never) and the failed upload before that (0 = none failed)
+  bool hotspot_up() const { return this->link_up_; }
+  uint32_t hotspot_joins() const { return this->link_joins_; }
+  uint32_t hotspot_gap_seconds() const { return this->link_gap_s_; }
+  uint32_t hotspot_lost_time() const { return this->link_lost_time_; }
+  int hotspot_lost_status() const { return this->link_lost_status_; }
 #endif
 
   void setup() override;
@@ -158,6 +165,7 @@ class LeafObd : public Component {
   void on_watch_reply_(uint32_t now);
   void finish_capture_();
   std::string record_head_(const char *kind);
+  uint32_t clock_time_();  // Unix time from the RTC, 0 = not set
   void note_power_(float amps, float volts, uint32_t now);
 
   // ---- storage (append-only ring of records in a raw data partition; with a TF card the card is used)
@@ -321,8 +329,22 @@ class LeafObd : public Component {
   TaskHandle_t up_task_{nullptr};
   uint32_t up_retry_at_{0};
   uint32_t up_backoff_{0};
+  uint32_t up_fail_row_{0};  // failed uploads since the last good one
   bool upload_task_ready_();
   void queue_upload_(std::string &&body);
+
+  // hotspot link
+  void hotspot_link_step_(uint32_t now);
+  void link_alive_();
+  bool link_up_{false};
+  uint32_t link_check_at_{0};
+  uint32_t link_alive_at_{0};
+  uint32_t link_alives_{0};
+  uint32_t link_joins_{0};
+  uint32_t link_gap_s_{0};
+  uint32_t link_lost_at_{0};
+  uint32_t link_lost_time_{0};
+  int link_lost_status_{0};
 
   // hotspot test
   enum TestStep : uint8_t { T_IDLE, T_LEAVE, T_SWITCH, T_JOIN, T_SEND, T_ANSWER, T_RETURN, T_HOME };
