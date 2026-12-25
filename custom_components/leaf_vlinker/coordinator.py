@@ -653,7 +653,9 @@ class LeafCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _on_esp_record(self, event: Event) -> None:
         rec: Any = None
         try:
-            rec = json.loads(event.data.get("payload") or "{}")
+            payload = event.data.get("payload") or "{}"
+            # an automation template (hotspot webhook) turns JSON text back into an object
+            rec = dict(payload) if isinstance(payload, dict) else json.loads(payload)
             replies = rec.get("r") or {}
             values, units = leaf.decode_record(replies)
         except (ValueError, TypeError, AttributeError) as err:

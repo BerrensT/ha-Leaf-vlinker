@@ -292,3 +292,25 @@ def test_placeholders_are_not_shown_as_values():
     assert leaf.decode_motor_rpm(bytes.fromhex("FF9C")) == {"motor_rpm": -100}
     d = leaf.decode_soh(bytes.fromhex("232822CC0C0090"))
     assert d["soh"] == 89.08 and "soh_raw" not in d
+
+
+async def test_webhook_automation_hands_over_records(hass: HomeAssistant, fake_elm) -> None:  # noqa: F811
+    """The hotspot automation renders the record with a template, which may turn it into an object again."""
+    from homeassistant.helpers.template import Template
+
+    await _setup(hass)
+    batt = leaf.payload_from_lines(ZE1_2101, "7BB").hex().upper()
+    t0 = int(datetime.now().timestamp())
+
+    def rec(s, km):
+        return {"s": s, "t": t0 + s, "c": s, "k": "zyklus", "f": [10, 0, 0, 0, 5.0, 0.0],
+                "r": {"79B:2101": batt, "797:221304": "62130480",
+                      "743:220E01": "620E01" + km.to_bytes(3, "big").hex().upper()}}
+
+    for s, km, tpl, kind in ((1, 47600, "{{ d | to_json }}", dict),
+                             (2, 47610, "{{ dict(d, hs=true) | to_json }}", str)):
+        payload = Template(tpl, hass).async_render({"d": rec(s, km)})
+        assert isinstance(payload, kind)
+        hass.bus.async_fire("esphome.leaf_obd_record", {"payload": payload, "quelle": "hotspot"})
+        await hass.async_block_till_done()
+        assert int(_st(hass, "sensor.leaf_akku_kilometerstand")) == km
